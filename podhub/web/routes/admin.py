@@ -21,7 +21,7 @@ from starlette.templating import Jinja2Templates
 from podhub.core.services import NotFound, Services
 from podhub.db.connection import get_meta
 from podhub.db.repositories import policy_for
-from podhub.domain.enums import Category, SourceKind
+from podhub.domain.enums import SourceKind
 from podhub.domain.models import SourceIdentity, utc_now
 from podhub.domain.policy import SourcePolicy
 from podhub.outputs.base import feed_url
@@ -33,10 +33,8 @@ router = APIRouter(prefix="/admin")
 templates = Jinja2Templates(directory=Path(__file__).parents[1] / "templates")
 HEADERS = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer"}
 TABS = {
-    "active": ("Active", "v.state IN ('running','pending')"),
-    "deferred": ("Deferred", "v.state='deferred'"),
+    "queue": ("Queue", "v.state IN ('running','pending','deferred')"),
     "failed": ("Failed", "v.state='failed'"),
-    "unclassified": ("Unclassified", "v.unclassified=1"),
     "unavailable": ("Unavailable", "v.state='unavailable'"),
     "ready": ("Ready", "v.state='ready'"),
 }
@@ -82,11 +80,24 @@ def form_policy(form: FormData, default: SourcePolicy, fields: tuple[str, ...]) 
 CSRF_COOKIE = "podhub_csrf"
 
 
+def _sign_csrf(services: Services, nonce: str) -> str:
+    return f"{nonce}.{hmac.digest(preview_key(services), f'csrf:{nonce}'.encode(), 'sha256').hex()}"
+
+
+def _valid_csrf(services: Services, token: str) -> bool:
+    nonce, sep, sig = token.partition(".")
+    if not sep or len(nonce) < 16 or not token.isascii():
+        return False
+    expected = hmac.digest(preview_key(services), f"csrf:{nonce}".encode(), "sha256").hex()
+    return hmac.compare_digest(sig, expected)
+
+
 def csrf_token_for(request: Request) -> tuple[str, bool]:
+    services: Services = request.app.state.services
     existing = request.cookies.get(CSRF_COOKIE, "")
-    if len(existing) >= 32 and existing.isascii():
+    if _valid_csrf(services, existing):
         return existing, False
-    return secrets.token_urlsafe(32), True
+    return _sign_csrf(services, secrets.token_urlsafe(24)), True
 
 
 def render(request: Request, filename: str, status_code: int = 200, **context: Any) -> Response:
@@ -134,9 +145,10 @@ async def checked_form(request: Request) -> AsyncIterator[FormData]:
         chunks.append(chunk)
     request._body = b"".join(chunks)
     async with request.form(max_fields=50, max_files=0, max_part_size=2_000_000) as form:
+        services: Services = request.app.state.services
         cookie_token = request.cookies.get(CSRF_COOKIE, "")
         submitted = request.headers.get("x-csrf-token") or text(form, "csrf_token")
-        if not cookie_token or not submitted or not hmac.compare_digest(cookie_token, submitted):
+        if not cookie_token or not submitted or not _valid_csrf(services, cookie_token) or not hmac.compare_digest(cookie_token, submitted):
             raise HTTPException(403, "cross-origin or missing CSRF token; refresh the page and try again")
         yield form
 
@@ -162,10 +174,16 @@ def overview(request: Request, *, partial: bool = False) -> Response:
         report = json.loads(get_meta(conn, "last_doctor", "{}"))
         attempts = conn.execute("SELECT * FROM attempts ORDER BY id DESC LIMIT 20").fetchall()
         last = conn.execute("SELECT max(ended_at) FROM attempts WHERE kind='download' AND outcome='ok'").fetchone()[0]
-        counts = dict(conn.execute(
+        raw_counts = dict(conn.execute(
             """SELECT state,count(*) FROM videos v WHERE state='ready' OR EXISTS
                (SELECT 1 FROM source_entries e WHERE e.video_id=v.video_id AND e.state='wanted') GROUP BY state""",
         ).fetchall())
+        counts = {
+            "queue": raw_counts.get("running", 0) + raw_counts.get("pending", 0) + raw_counts.get("deferred", 0),
+            "failed": raw_counts.get("failed", 0),
+            "unavailable": raw_counts.get("unavailable", 0),
+            "ready": raw_counts.get("ready", 0),
+        }
         orphans = json.loads(get_meta(conn, "orphan_audio", "[]"))
     return render(request, "overview_panel.html" if partial else "overview.html",
                   nav="overview", title="Overview", paused=paused, reason=reason, breakers=s.list_breakers(),
@@ -316,14 +334,14 @@ async def episode_action(request: Request, sid: int, vid: str) -> Response:
 
 
 @router.get("/videos")
-def videos_page(request: Request, status: str = "active", page: int = Query(1, ge=1, le=100000)) -> Response:
+def videos_page(request: Request, status: str = "queue", page: int = Query(1, ge=1, le=100000)) -> Response:
     if status not in TABS:
         raise ValueError("unknown video status")
     s: Services = request.app.state.services
     with s.db.connect() as conn:
         rows = conn.execute(
             f"""SELECT v.* FROM videos v WHERE {TABS[status][1]}
-                AND (v.state!='pending' OR EXISTS (SELECT 1 FROM source_entries e
+                AND (v.state='ready' OR EXISTS (SELECT 1 FROM source_entries e
                 WHERE e.video_id=v.video_id AND e.state='wanted'))
                 ORDER BY v.priority DESC, v.published_at IS NULL, v.published_at DESC,
                          v.updated_at DESC, v.video_id LIMIT 101 OFFSET ?""",
@@ -332,7 +350,7 @@ def videos_page(request: Request, status: str = "active", page: int = Query(1, g
         has_pacing_override = bool(get_meta(conn, "pacing_overrides"))
     return render(
         request, "videos.html", title="Videos & Queue", nav="videos", rows=rows[:100],
-        tabs=TABS, status=status, page=page, more=len(rows) > 100, categories=list(Category),
+        tabs=TABS, status=status, page=page, more=len(rows) > 100,
         pacing=s.effective_pacing(), pacing_stats=s.pacing_stats(), has_pacing_override=has_pacing_override,
     )
 
@@ -366,13 +384,34 @@ def video_detail(request: Request, vid: str) -> Response:
         video = conn.execute("SELECT * FROM videos WHERE video_id=?", (vid,)).fetchone()
         attempts = conn.execute("SELECT * FROM attempts WHERE video_id=? ORDER BY id DESC", (vid,)).fetchall()
         folders = conn.execute(
-            """SELECT s.id,s.slug,s.title,e.state,e.entry_media_path FROM source_entries e
+            """SELECT s.id,s.slug,s.title,e.state,e.filter_reason,e.entry_media_path FROM source_entries e
                JOIN sources s ON s.id=e.source_id WHERE e.video_id=? ORDER BY s.id""", (vid,),
         ).fetchall()
     if video is None:
         raise NotFound("video does not exist")
+    has_wanted = any(row["state"] == "wanted" for row in folders)
+    can_download = any(
+        row["state"] == "candidate" or (row["state"] == "filtered" and row["filter_reason"] == "Skipped by administrator")
+        for row in folders
+    )
+    if video["state"] == "running":
+        display_status = "Downloading"
+    elif video["state"] == "ready":
+        display_status = "Ready"
+    elif not has_wanted:
+        stopped = any(row["filter_reason"] == "Skipped by administrator" for row in folders)
+        display_status = "Stopped" if stopped else "Not queued"
+    elif video["state"] == "deferred":
+        display_status = "Upcoming"
+    elif video["state"] == "pending" and (video["attempt_count"] or video["next_attempt_at"]):
+        display_status = "Retrying"
+    elif video["state"] == "pending":
+        display_status = "Queued"
+    else:
+        display_status = video["state"].capitalize()
     return render(request, "video_detail.html", title=video["title"], nav="videos", video=video,
-                  attempts=attempts, folders=folders)
+                  attempts=attempts, folders=folders, has_wanted=has_wanted,
+                  can_download=can_download, display_status=display_status)
 
 
 @router.post("/videos/{vid}")
@@ -380,6 +419,12 @@ async def video_action(request: Request, vid: str) -> Response:
     s: Services = request.app.state.services
     async with checked_form(request) as form:
         s.video_command(vid, text(form, "action"))
+        from_tab = text(form, "from_tab")
+        from_page = number(form, "from_page")
+    if from_tab in TABS:
+        if from_page and from_page > 1:
+            return redirect(f"/admin/videos?status={from_tab}&page={from_page}")
+        return redirect(f"/admin/videos?status={from_tab}")
     return redirect(f"/admin/videos/{vid}")
 
 

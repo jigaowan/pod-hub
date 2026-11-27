@@ -5,7 +5,7 @@
 <section class="panel stack">
   <dl>
     <dt>Video</dt><dd><a href="https://www.youtube.com/watch?v={{ video.video_id }}" rel="noreferrer">{{ video.video_id }}</a></dd>
-    <dt>State</dt><dd>{{ video.state }}</dd><dt>Priority</dt><dd>{{ video.priority }}</dd>
+    <dt>Status</dt><dd>{{ display_status }}</dd><dt>Priority</dt><dd>{{ video.priority }}</dd>
     <dt>Published</dt><dd>{{ video.published_at or '—' }}</dd>
     <dt>Duration</dt><dd>{{ video.media_duration_s or video.duration_s or '—' }} seconds</dd>
     <dt>Availability</dt><dd>{{ video.availability or '—' }}</dd>
@@ -15,10 +15,18 @@
   </dl>
   {% if video.description %}<details><summary>Description</summary><p class="wrap">{{ video.description }}</p></details>{% endif %}
   <div class="actions">
-    {% if video.state not in ['ready', 'running', 'purged'] %}
-    {{ action(url,'retry','Retry Now',variant='secondary') }}
-    {{ action(url,'prioritize','Prioritize',variant='secondary') }}
-    {{ action(url,'skip','Mark Unavailable',variant='danger') }}
+    {% if video.state == 'running' %}
+    {{ action(url,'stop','Stop',variant='danger') }}
+    {% elif has_wanted and video.state in ['pending', 'deferred'] %}
+    {{ action(url,'run_now','Run Now',variant='secondary') }}
+    {{ action(url,'stop','Stop',variant='danger') }}
+    {% elif has_wanted and video.state == 'failed' %}
+    {{ action(url,'retry','Retry',variant='secondary') }}
+    {{ action(url,'stop','Stop',variant='danger') }}
+    {% elif has_wanted and video.state == 'unavailable' %}
+    {{ action(url,'retry','Retry',variant='secondary') }}
+    {% elif not has_wanted and video.state != 'ready' and can_download %}
+    {{ action(url,'download','Download',variant='secondary') }}
     {% endif %}
   </div>
 </section>

@@ -377,6 +377,62 @@ async def test_unattempted_queued_history_never_expires_before_first_attempt(ser
         assert row["give_up_at"] > stamp()
 
 
+async def test_stopping_running_download_cancels_task_and_marks_stopped(services, source_factory, sample_media):
+    sid = await source_factory("StopRunning")
+    services.add_video(sid, VIDEO)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_fetch():
+        started.set()
+        await release.wait()
+        return RunResult()
+
+    services.runner.before_fetch = slow_fetch
+    scheduler = Scheduler(services)
+    services.set_download_canceller(scheduler.cancel_video)
+    with services.db.transaction() as conn:
+        for key in ("last_retention_at", "last_reconcile_at", "last_backup_at", "last_doctor_tick"):
+            set_meta(conn, key, stamp())
+    await scheduler.tick()
+    await asyncio.wait_for(started.wait(), timeout=2)
+    services.video_command(VIDEO, "stop")
+    await asyncio.gather(*list(scheduler.tasks.get("download", ())), return_exceptions=True)
+    with services.db.connect() as conn:
+        video = conn.execute("SELECT state,running_since,give_up_at FROM videos WHERE video_id=?", (VIDEO,)).fetchone()
+        assert (video["state"], video["running_since"], video["give_up_at"]) == ("pending", None, None)
+        entry = conn.execute("SELECT state,filter_reason FROM source_entries WHERE source_id=? AND video_id=?", (sid, VIDEO)).fetchone()
+        assert (entry["state"], entry["filter_reason"]) == ("filtered", "Skipped by administrator")
+        attempt = conn.execute("SELECT outcome,error_excerpt FROM attempts WHERE kind='download' AND video_id=?", (VIDEO,)).fetchone()
+        assert (attempt["outcome"], attempt["error_excerpt"]) == ("skipped", "Stopped by administrator")
+
+
+async def test_return_claim_checks_attempt_ownership_and_prestart_cancel_cleans_up(services, source_factory):
+    sid = await source_factory("ClaimOwnership")
+    services.add_video(sid, VIDEO)
+    with services.db.transaction() as conn:
+        claim_video(conn, stamp())
+        old_attempt = start_attempt(conn, "download", sid, VIDEO)
+        conn.execute("UPDATE attempts SET outcome='skipped' WHERE id=?", (old_attempt,))
+        new_attempt = start_attempt(conn, "download", sid, VIDEO)
+    # Stale old_attempt cannot release new_attempt's running video claim.
+    services.downloader.return_claim(VIDEO, old_attempt, "Stopped by administrator", clear_deadline=True)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT state FROM videos WHERE video_id=?", (VIDEO,)).fetchone()[0] == "running"
+        assert conn.execute("SELECT outcome FROM attempts WHERE id=?", (new_attempt,)).fetchone()[0] == "running"
+    # Pre-start cancellation (before coroutine first turn) still releases claim via scheduler done callback.
+    scheduler = Scheduler(services)
+    services.set_download_canceller(scheduler.cancel_video)
+    with services.db.connect() as conn:
+        video = conn.execute("SELECT * FROM videos WHERE video_id=?", (VIDEO,)).fetchone()
+    scheduler.spawn("download", services.downloader.execute(video, sid, new_attempt), download_claim=(VIDEO, new_attempt))
+    services.video_command(VIDEO, "stop")
+    await asyncio.gather(*list(scheduler.tasks.get("download", ())), return_exceptions=True)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT state,running_since FROM videos WHERE video_id=?", (VIDEO,)).fetchone()[:] == ("pending", None)
+        assert conn.execute("SELECT outcome,error_excerpt FROM attempts WHERE id=?", (new_attempt,)).fetchone()[:] == ("skipped", "Stopped by administrator")
+
+
 async def test_rate_limit_cooldown_preserves_budget_and_recovers(services, source_factory, sample_media):
     sid = await source_factory("Cooldown")
     services.add_video(sid, VIDEO)

@@ -201,16 +201,38 @@ class Downloader:
                     failure = classify(run, used_cookie=cookie_id is not None, minimum=self.config.toolchain.min_ytdlp_version)
                     await self.record_failure(video, source_id, cookie_id, cookie_updated_at, attempt, run, failure)
         except asyncio.CancelledError:
-            self.return_claim(vid, attempt, "Interrupted by shutdown")
+            with self.db.connect() as conn:
+                still_wanted = bool(conn.execute(
+                    "SELECT 1 FROM source_entries WHERE video_id=? AND state='wanted' LIMIT 1", (vid,),
+                ).fetchone())
+                enabled_wanted = bool(conn.execute(
+                    """SELECT 1 FROM source_entries e JOIN sources s ON s.id=e.source_id
+                       WHERE e.video_id=? AND e.state='wanted' AND s.enabled=1 LIMIT 1""", (vid,),
+                ).fetchone())
+            reason = "Interrupted by shutdown" if enabled_wanted else "Stopped by administrator"
+            self.return_claim(vid, attempt, reason, clear_deadline=not still_wanted)
+            if not still_wanted:
+                shutil.rmtree(parts, ignore_errors=True)
             raise
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
             failure = classify(run, used_cookie=cookie_id is not None)
             await self.record_failure(video, source_id, cookie_id, cookie_updated_at, attempt, run, failure)
 
-    def return_claim(self, vid: str, attempt: int, reason: str) -> None:
+    def return_claim(self, vid: str, attempt: int, reason: str, *, clear_deadline: bool = False) -> None:
         with self.db.transaction() as conn:
-            conn.execute("UPDATE videos SET state='pending',running_since=NULL WHERE video_id=? AND state='running'", (vid,))
+            owns_claim = bool(conn.execute(
+                "SELECT 1 FROM attempts WHERE id=? AND outcome='running'", (attempt,),
+            ).fetchone())
+            if not owns_claim:
+                return
+            if clear_deadline:
+                conn.execute(
+                    "UPDATE videos SET state='pending',running_since=NULL,next_attempt_at=NULL,give_up_at=NULL WHERE video_id=? AND state='running'",
+                    (vid,),
+                )
+            else:
+                conn.execute("UPDATE videos SET state='pending',running_since=NULL WHERE video_id=? AND state='running'", (vid,))
             interrupt_attempt(conn, self.breakers, attempt, reason)
 
     def finish_filtered(

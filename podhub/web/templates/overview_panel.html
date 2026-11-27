@@ -26,8 +26,8 @@
     <section class="panel">
       <h2>Queue</h2>
       <dl>
-        {% for key in ['pending','running','deferred','failed','unavailable','ready'] %}
-        <dt>{{ key|capitalize }}</dt><dd>{{ counts.get(key, 0) }}</dd>
+        {% for key, label in [('queue','Queue'),('failed','Failed'),('unavailable','Unavailable'),('ready','Ready')] %}
+        <dt><a href="/admin/videos?status={{ key }}">{{ label }}</a></dt><dd>{{ counts.get(key, 0) }}</dd>
         {% endfor %}
       </dl>
       <a href="/admin/videos">Open queue</a>

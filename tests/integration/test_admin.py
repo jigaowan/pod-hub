@@ -73,6 +73,8 @@ def test_admin_source_preview_confirm_and_actions(services):
         assert client.post("/admin/system", data={"action": "pause"}, headers={"X-CSRF-Token": "wrong"}).status_code == 403
         assert client.post("/admin/system", data={"action": "pause"}, headers={"Sec-Fetch-Site": "cross-site", **csrf}).status_code == 403
         assert client.post("/admin/system", data={"action": "pause"}, headers={"Sec-Fetch-Site": "same-site", **csrf}).status_code == 403
+        # Forged unsigned CSRF cookie (even matching header) must be rejected.
+        assert client.post("/admin/system", data={"action": "pause"}, cookies={"podhub_csrf": "forged-unsigned-token-0123456789"}, headers={"X-CSRF-Token": "forged-unsigned-token-0123456789"}).status_code == 403
         assert client.post("/admin/system", data={"action": "pause"}, headers={
             "Sec-Fetch-Site": "same-origin", "Origin": "https://temp-proxy.example", **csrf,
         }).status_code == 200
@@ -151,10 +153,12 @@ async def test_admin_queue_status_bulk_retry_and_video_timeline(services, source
         conn.execute("UPDATE videos SET state='failed',last_category='corrupted_artifact' WHERE video_id=?", (OTHER,))
     with TestClient(create_app(services=services, run_scheduler=False)) as client:
         csrf = csrf_headers(client)
-        for tab in ("active", "deferred", "failed", "unclassified", "unavailable", "ready"):
+        for tab in ("queue", "failed", "unavailable", "ready"):
             assert client.get(f"/admin/videos?status={tab}").status_code == 200
-        found = client.get("/admin/videos?status=unclassified").text
-        assert VIDEO in found and OTHER not in found
+        failed_html = client.get("/admin/videos?status=failed").text
+        assert VIDEO in failed_html and OTHER in failed_html and "unclassified" in failed_html
+        assert f'action="/admin/videos/{VIDEO}"' in failed_html
+        assert 'name="action" value="retry"' not in client.get("/admin/videos?status=queue").text
         assert "Attempt timeline" in client.get(f"/admin/videos/{VIDEO}").text
         assert client.post("/admin/videos", data={"action": "pacing", "max_concurrent_downloads": "2", "min_launch_gap_s": "10", "launch_jitter_s": "15", "backfill_min_gap_s": "45", "backfill_jitter_s": "30", "backfill_daily_cap": "12", "daily_download_cap": "50"}, headers=csrf).status_code == 200
         assert services.effective_pacing().backfill_daily_cap == 12
@@ -162,10 +166,30 @@ async def test_admin_queue_status_bulk_retry_and_video_timeline(services, source
         assert "&#34;backfill_daily_cap&#34;: 12" in client.get("/admin/cookies").text
         assert client.post("/admin/videos", data={"action": "reset-pacing"}, headers=csrf).status_code == 200
         assert services.effective_pacing().backfill_daily_cap == services.config.pacing.backfill_daily_cap
-        assert client.post("/admin/videos", data={"action": "retry", "category": "unclassified"}, headers=csrf).status_code == 200
+        retried = client.post(f"/admin/videos/{VIDEO}", data={"action": "retry", "from_tab": "failed"}, headers=csrf, follow_redirects=False)
+        assert retried.status_code == 303 and retried.headers["location"] == "/admin/videos?status=failed"
         with services.db.connect() as conn:
             assert conn.execute("SELECT state FROM videos WHERE video_id=?", (VIDEO,)).fetchone()[0] == "pending"
             assert conn.execute("SELECT state FROM videos WHERE video_id=?", (OTHER,)).fetchone()[0] == "failed"
+        # Video detail exposes state-appropriate actions and never "Mark Unavailable".
+        queued_detail = client.get(f"/admin/videos/{VIDEO}").text
+        assert "Run Now" in queued_detail and "Stop" in queued_detail and "Mark Unavailable" not in queued_detail
+        assert client.post(f"/admin/videos/{VIDEO}", data={"action": "run_now"}, headers=csrf).status_code == 200
+        with services.db.connect() as conn:
+            row = conn.execute("SELECT state,priority,next_attempt_at FROM videos WHERE video_id=?", (VIDEO,)).fetchone()
+            assert (row["state"], row["priority"], row["next_attempt_at"]) == ("pending", 100, None)
+        # Stopping a failed video clears it from Failed without polluting Unavailable.
+        assert client.post(f"/admin/videos/{OTHER}", data={"action": "stop"}, headers=csrf).status_code == 200
+        assert OTHER not in client.get("/admin/videos?status=failed").text
+        assert OTHER not in client.get("/admin/videos?status=unavailable").text
+        # A stale inline Retry on a stopped video must NOT re-enroll it.
+        assert client.post(f"/admin/videos/{OTHER}", data={"action": "retry", "from_tab": "failed", "from_page": "2"}, headers=csrf, follow_redirects=False).headers["location"] == "/admin/videos?status=failed&page=2"
+        assert OTHER not in client.get("/admin/videos?status=queue").text
+        stopped_detail = client.get(f"/admin/videos/{OTHER}").text
+        assert "Stopped" in stopped_detail and "Download" in stopped_detail
+        # Re-downloading a stopped video puts it back in Queue.
+        assert client.post(f"/admin/videos/{OTHER}", data={"action": "download"}, headers=csrf).status_code == 200
+        assert OTHER in client.get("/admin/videos?status=queue").text
 
 
 async def test_cookies_create_update_expire_validate_and_delete(services, source_factory):

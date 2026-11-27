@@ -67,7 +67,23 @@ class Scheduler:
         def done(finished: asyncio.Task[None]) -> None:
             tasks.discard(finished)
             claim = self.active_downloads.pop(finished, None)
-            if not finished.cancelled() and (error := finished.exception()):
+            if finished.cancelled():
+                if claim is not None:
+                    vid, attempt = claim
+                    try:
+                        with self.services.db.connect() as conn:
+                            still_wanted = bool(conn.execute(
+                                "SELECT 1 FROM source_entries WHERE video_id=? AND state='wanted' LIMIT 1", (vid,),
+                            ).fetchone())
+                            enabled_wanted = bool(conn.execute(
+                                """SELECT 1 FROM source_entries e JOIN sources s ON s.id=e.source_id
+                                   WHERE e.video_id=? AND e.state='wanted' AND s.enabled=1 LIMIT 1""", (vid,),
+                            ).fetchone())
+                        reason = "Interrupted by shutdown" if enabled_wanted else "Stopped by administrator"
+                        self.services.downloader.return_claim(vid, attempt, reason, clear_deadline=not still_wanted)
+                    except Exception:
+                        log.exception("Failed to release cancelled claim for %s", vid)
+            elif error := finished.exception():
                 log.error("%s task failed", group, exc_info=error)
                 if claim is not None:
                     vid, attempt = claim
@@ -187,6 +203,14 @@ class Scheduler:
         for task in self.tasks.get("download", ()):
             if not task.cancelling():
                 task.cancel()
+
+    def cancel_video(self, video_id: str) -> bool:
+        cancelled = False
+        for task, (vid, _attempt) in list(self.active_downloads.items()):
+            if vid == video_id and not task.done() and not task.cancelling():
+                task.cancel()
+                cancelled = True
+        return cancelled
 
     def below_cap(self, conn: sqlite3.Connection, limit: int) -> bool:
         if not limit:

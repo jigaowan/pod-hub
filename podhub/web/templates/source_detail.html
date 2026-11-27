@@ -19,6 +19,16 @@
   {{ action(url,'rotate','Rotate Token',variant='secondary') }}
   {% if source.last_error_message %}<p class="warn-text wrap">{{ source.last_error_message }}</p>{% endif %}
 </section>
+{% if source.kind == 'manual' %}
+<section class="panel">
+  <h2>Add Single Video</h2>
+  <form method="post" action="{{ url }}" class="control-row">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>YouTube video URL or ID <input name="video" required></label>
+    <button name="action" value="add-video">Add Video</button>
+  </form>
+</section>
+{% endif %}
 <section class="panel stack">
   <h2>Source settings</h2>
   <form method="post" action="{{ url }}" class="stack">
@@ -62,12 +72,17 @@
         <td>{{ row.state }}{% if row.pinned %} · Pinned{% endif %}{% if row.filter_reason %}<br>{{ row.filter_reason }}{% endif %}</td>
         <td>{{ row.video_state }}</td>
         <td class="actions">
-          {% if row.state not in ['retiring', 'evicted'] %}
-          {{ action(episode_url, 'unpin' if row.pinned else 'pin', 'Unpin' if row.pinned else 'Pin', variant='secondary') }}
+          {% if row.pinned and row.state not in ['retiring', 'evicted'] %}
+          {{ action(episode_url, 'unpin', 'Unpin', variant='secondary') }}
+          {% elif row.state == 'published' %}
+          {{ action(episode_url, 'pin', 'Pin', variant='secondary') }}
           {% endif %}
-          {% if row.state in ['candidate','filtered'] %}{{ action(episode_url,'promote','Promote',variant='secondary') }}{% endif %}
-          {% if row.state in ['candidate','wanted'] %}{{ action(episode_url,'skip','Skip',variant='secondary') }}{% endif %}
-          {% if row.state == 'wanted' %}{{ action(episode_url,'retry','Retry',variant='secondary') }}{% endif %}
+          {% if row.state == 'candidate' or (row.state == 'filtered' and row.filter_reason == 'Skipped by administrator') %}
+          {{ action(episode_url, 'download', 'Download', variant='secondary') }}
+          {% elif row.state == 'wanted' %}
+            {% if row.video_state in ['failed', 'unavailable'] %}{{ action(episode_url, 'retry', 'Retry', variant='secondary') }}{% endif %}
+            {{ action(episode_url, 'stop', 'Stop', variant='secondary') }}
+          {% endif %}
         </td>
       </tr>
     {% else %}<tr><td colspan="4">No episodes yet.</td></tr>{% endfor %}

@@ -29,10 +29,12 @@ def create_app(
         with services.service_lock():
             scheduler = Scheduler(services)
             scheduler.recover()
+            services.set_download_canceller(scheduler.cancel_video)
             task = asyncio.create_task(scheduler.run(), name="podhub:scheduler")
             try:
                 yield
             finally:
+                services.set_download_canceller(None)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 

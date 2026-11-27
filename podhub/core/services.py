@@ -6,6 +6,7 @@ import json
 import secrets
 import shutil
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -73,6 +74,10 @@ class Services:
         self.worker = PostprocessWorker(config.paths, self.db, self.registry)
         self.discovery = Discovery(config, self.db, self.runner, self.breakers, self.notifier)
         self.downloader = Downloader(config, self.db, self.runner, self.breakers, self.notifier, self.worker)
+        self._cancel_download: Callable[[str], bool] | None = None
+
+    def set_download_canceller(self, callback: Callable[[str], bool] | None) -> None:
+        self._cancel_download = callback
 
     def initialize(self) -> None:
         paths = self.config.paths
@@ -352,22 +357,47 @@ class Services:
             self.want(conn, source_id, vid, 100, manual=True)
         return vid
 
+    def _cleanup_unwanted_video(self, conn: sqlite3.Connection, video_id: str) -> tuple[bool, bool]:
+        any_wanted = bool(conn.execute(
+            "SELECT 1 FROM source_entries WHERE video_id=? AND state='wanted' LIMIT 1", (video_id,),
+        ).fetchone())
+        enabled_wanted = bool(conn.execute(
+            """SELECT 1 FROM source_entries e JOIN sources s ON s.id=e.source_id
+               WHERE e.video_id=? AND e.state='wanted' AND s.enabled=1 LIMIT 1""", (video_id,),
+        ).fetchone())
+        if not any_wanted:
+            conn.execute(
+                """UPDATE videos SET state='pending',next_attempt_at=NULL,give_up_at=NULL,updated_at=?
+                   WHERE video_id=? AND state IN ('pending','deferred','failed','unavailable')""",
+                (stamp(), video_id),
+            )
+        return (not enabled_wanted), (not any_wanted)
+
     def episode_command(self, source_id: int, video_id: str, action: str) -> None:
+        should_cancel = False
+        remove_partials = False
         with self.db.transaction() as conn:
             row = conn.execute("SELECT * FROM source_entries WHERE source_id=? AND video_id=?", (source_id, video_id)).fetchone()
             if row is None:
                 raise NotFound("episode does not exist")
-            if action in ("pin", "unpin") and row["state"] not in ("retiring", "evicted"):
-                conn.execute("UPDATE source_entries SET pinned=? WHERE source_id=? AND video_id=?", (int(action == "pin"), source_id, video_id))
-            elif action in ("promote", "retry"):
+            if action in ("pin", "unpin"):
+                if row["state"] not in ("retiring", "evicted"):
+                    conn.execute("UPDATE source_entries SET pinned=? WHERE source_id=? AND video_id=?", (int(action == "pin"), source_id, video_id))
+            elif action in ("download", "promote", "retry"):
                 self.want(conn, source_id, video_id, 100, manual=True)
-            elif action == "skip":
+            elif action in ("stop", "skip"):
                 conn.execute(
-                    """UPDATE source_entries SET state='filtered',filter_reason='Skipped by administrator'
-                       WHERE source_id=? AND video_id=? AND state IN ('wanted','candidate','filtered')""", (source_id, video_id),
+                    """UPDATE source_entries SET state='filtered',filter_reason=?
+                       WHERE source_id=? AND video_id=? AND state IN ('wanted','candidate','filtered')""",
+                    (ADMIN_SKIP_REASON, source_id, video_id),
                 )
-            elif action not in ("pin", "unpin"):
+                should_cancel, remove_partials = self._cleanup_unwanted_video(conn, video_id)
+            else:
                 raise ValueError("invalid episode action")
+        if should_cancel and self._cancel_download:
+            self._cancel_download(video_id)
+        if remove_partials:
+            shutil.rmtree(safe_path(self.config.paths.state_dir / "tmp", f"retry-{video_id}"), ignore_errors=True)
 
     def pause(self, paused: bool) -> None:
         with self.db.transaction() as conn:
@@ -407,20 +437,51 @@ class Services:
         return len(rows)
 
     def video_command(self, video_id: str, action: str) -> None:
-        if action == "retry":
-            self.retry(video_id=video_id)
-            return
+        should_cancel = False
+        remove_partials = False
         with self.db.transaction() as conn:
-            if action == "prioritize":
-                conn.execute("UPDATE videos SET priority=100 WHERE video_id=?", (video_id,))
-            elif action == "skip":
+            video = conn.execute("SELECT * FROM videos WHERE video_id=?", (video_id,)).fetchone()
+            if video is None:
+                raise NotFound("video does not exist")
+            if action == "retry":
+                has_wanted = bool(conn.execute(
+                    "SELECT 1 FROM source_entries WHERE video_id=? AND state='wanted' LIMIT 1", (video_id,),
+                ).fetchone())
+                if has_wanted:
+                    activate_video(conn, self.config, video_id, 100, retry=True)
+            elif action == "download":
+                stopped_count = conn.execute(
+                    """UPDATE source_entries SET state='wanted',filter_reason=NULL,is_history=0
+                       WHERE video_id=? AND state='filtered' AND filter_reason=?""",
+                    (video_id, ADMIN_SKIP_REASON),
+                ).rowcount
+                if stopped_count == 0:
+                    conn.execute(
+                        """UPDATE source_entries SET state='wanted',filter_reason=NULL,is_history=0
+                           WHERE video_id=? AND state='candidate'""",
+                        (video_id,),
+                    )
+                if conn.execute("SELECT 1 FROM source_entries WHERE video_id=? AND state='wanted' LIMIT 1", (video_id,)).fetchone():
+                    activate_video(conn, self.config, video_id, 100, retry=True)
+            elif action in ("run_now", "prioritize"):
                 conn.execute(
-                    """UPDATE videos SET state='unavailable',next_attempt_at=NULL,running_since=NULL,
-                       last_error='Skipped by administrator',updated_at=?
-                       WHERE video_id=? AND state NOT IN ('ready','running')""", (stamp(), video_id),
+                    """UPDATE videos SET state='pending',priority=100,next_attempt_at=NULL,updated_at=?
+                       WHERE video_id=? AND state IN ('pending','deferred')""",
+                    (stamp(), video_id),
                 )
+            elif action == "stop":
+                conn.execute(
+                    """UPDATE source_entries SET state='filtered',filter_reason=?
+                       WHERE video_id=? AND state='wanted'""",
+                    (ADMIN_SKIP_REASON, video_id),
+                )
+                should_cancel, remove_partials = self._cleanup_unwanted_video(conn, video_id)
             else:
                 raise ValueError("invalid video action")
+        if should_cancel and self._cancel_download:
+            self._cancel_download(video_id)
+        if remove_partials:
+            shutil.rmtree(safe_path(self.config.paths.state_dir / "tmp", f"retry-{video_id}"), ignore_errors=True)
 
     def cookies(self) -> list[sqlite3.Row]:
         with self.db.connect() as conn:

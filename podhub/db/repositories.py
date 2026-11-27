@@ -73,9 +73,11 @@ def activate_video(
     deadline = stamp(now, seconds=config.retry.give_up_after_days * 86400)
     if retry:
         conn.execute(
-            """UPDATE videos SET state='pending', priority=?, next_attempt_at=NULL, running_since=NULL,
+            """UPDATE videos SET state=CASE WHEN state='running' THEN 'running' ELSE 'pending' END,
+               priority=?, next_attempt_at=NULL,
+               running_since=CASE WHEN state='running' THEN running_since ELSE NULL END,
                give_up_at=?, attempt_count=0, category_attempts_json='{}', unclassified=0, updated_at=?
-               WHERE video_id=? AND state NOT IN ('ready','running')""",
+               WHERE video_id=? AND state!='ready'""",
             (priority, deadline, stamp(now), video_id),
         )
     else:
