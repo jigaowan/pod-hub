@@ -292,3 +292,30 @@ def test_app_version_uses_build_override(monkeypatch, services):
             assert "v2.0.2+abc1234" in client.get("/admin").text
     finally:
         app_version.cache_clear()
+
+
+async def test_overview_shows_kpis_activity_and_conditional_alerts(services, source_factory):
+    sid = await source_factory("Podcast Show")
+    services.add_video(sid, VIDEO)
+    services.add_video(sid, OTHER)
+    with services.db.transaction() as conn:
+        conn.execute(
+            "UPDATE videos SET state='ready',title='Finished Episode',ready_at=?,media_bytes=10485760,media_duration_s=1800 WHERE video_id=?",
+            (stamp(), VIDEO),
+        )
+        conn.execute(
+            "UPDATE source_entries SET state='published',published_at=? WHERE source_id=? AND video_id=?",
+            (stamp(), sid, VIDEO),
+        )
+        conn.execute("UPDATE videos SET title='Queued Episode' WHERE video_id=?", (OTHER,))
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        healthy = client.get("/admin").text
+        assert "Subscriptions" in healthy and "Recently Downloaded" in healthy and "Now &amp; Next" in healthy
+        assert "Finished Episode" in healthy and "10.0 MiB" in healthy and "30m" in healthy
+        assert "Queued Episode" in healthy
+        assert "Attention needed" not in healthy
+        # Tripping a breaker or recording a failing source surfaces the conditional Attention needed banner.
+        with services.db.transaction() as conn:
+            conn.execute("UPDATE sources SET consecutive_failures=2,last_error_message='429 rate limited' WHERE id=?", (sid,))
+        alerted = client.get("/admin").text
+        assert "Attention needed" in alerted and "2 failures" in alerted and "429 rate limited" in alerted

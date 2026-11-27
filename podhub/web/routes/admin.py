@@ -166,6 +166,29 @@ def age(value: str | None) -> str:
     return f"{seconds // 86400}d ago"
 
 
+def fmt_bytes(value: int | None) -> str:
+    if not value:
+        return "0 B"
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TiB"
+
+
+def fmt_duration(seconds: int | None) -> str:
+    if not seconds or seconds <= 0:
+        return "—"
+    hours, rem = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
 def overview(request: Request, *, partial: bool = False) -> Response:
     s: Services = request.app.state.services
     with s.db.connect() as conn:
@@ -180,14 +203,80 @@ def overview(request: Request, *, partial: bool = False) -> Response:
         ).fetchall())
         counts = {
             "queue": raw_counts.get("running", 0) + raw_counts.get("pending", 0) + raw_counts.get("deferred", 0),
+            "running": raw_counts.get("running", 0),
             "failed": raw_counts.get("failed", 0),
             "unavailable": raw_counts.get("unavailable", 0),
             "ready": raw_counts.get("ready", 0),
         }
+        src_row = conn.execute(
+            """SELECT count(*) AS total,
+                      coalesce(sum(CASE WHEN enabled=1 THEN 1 ELSE 0 END), 0) AS enabled,
+                      coalesce(sum(CASE WHEN enabled=0 THEN 1 ELSE 0 END), 0) AS paused,
+                      coalesce(sum(CASE WHEN enabled=1 AND consecutive_failures>0 THEN 1 ELSE 0 END), 0) AS failing
+               FROM sources""",
+        ).fetchone()
+        source_stats = dict(src_row)
+        failing_sources = conn.execute(
+            """SELECT id,title,consecutive_failures,last_error_category,last_error_message
+               FROM sources WHERE enabled=1 AND consecutive_failures>0
+               ORDER BY consecutive_failures DESC, id LIMIT 10""",
+        ).fetchall()
+        problem_cookies = conn.execute(
+            "SELECT id,name,status FROM cookie_profiles WHERE status IN ('expired','suspect') ORDER BY id",
+        ).fetchall()
+        library_bytes = conn.execute(
+            "SELECT coalesce(sum(media_bytes), 0) FROM videos WHERE state='ready'",
+        ).fetchone()[0]
+        downloading = [
+            {**dict(row), "elapsed": age(row["running_since"])}
+            for row in conn.execute(
+                """SELECT v.video_id,v.title,v.running_since,
+                          (SELECT s.title FROM source_entries e JOIN sources s ON s.id=e.source_id
+                           WHERE e.video_id=v.video_id AND e.state='wanted' ORDER BY s.id LIMIT 1) AS source_title
+                   FROM videos v WHERE v.state='running' ORDER BY v.running_since, v.video_id LIMIT 5""",
+            ).fetchall()
+        ]
+        up_next = conn.execute(
+            """SELECT v.video_id,v.title,v.state,v.priority,v.attempt_count,v.next_attempt_at,
+                      (SELECT s.title FROM source_entries e JOIN sources s ON s.id=e.source_id
+                       WHERE e.video_id=v.video_id AND e.state='wanted' AND s.enabled=1 ORDER BY s.id LIMIT 1) AS source_title
+               FROM videos v
+               WHERE v.state IN ('pending','deferred')
+                 AND EXISTS (SELECT 1 FROM source_entries e JOIN sources s ON s.id=e.source_id
+                             WHERE e.video_id=v.video_id AND e.state='wanted' AND s.enabled=1)
+               ORDER BY v.priority DESC, v.published_at IS NULL, v.published_at DESC, v.created_at, v.video_id LIMIT 5""",
+        ).fetchall()
+        recent_ready = [
+            {
+                **dict(row),
+                "size_label": fmt_bytes(row["media_bytes"]),
+                "duration_label": fmt_duration(row["media_duration_s"]),
+                "ready_ago": age(row["ready_at"]),
+            }
+            for row in conn.execute(
+                """SELECT v.video_id,v.title,v.ready_at,v.media_bytes,v.media_duration_s,
+                          (SELECT s.title FROM source_entries e JOIN sources s ON s.id=e.source_id
+                           WHERE e.video_id=v.video_id AND e.state='published' ORDER BY e.published_at DESC, s.id LIMIT 1) AS source_title,
+                          (SELECT s.id FROM source_entries e JOIN sources s ON s.id=e.source_id
+                           WHERE e.video_id=v.video_id AND e.state='published' ORDER BY e.published_at DESC, s.id LIMIT 1) AS source_id
+                   FROM videos v WHERE v.state='ready' ORDER BY v.ready_at DESC, v.video_id DESC LIMIT 8""",
+            ).fetchall()
+        ]
         orphans = json.loads(get_meta(conn, "orphan_audio", "[]"))
-    return render(request, "overview_panel.html" if partial else "overview.html",
-                  nav="overview", title="Overview", paused=paused, reason=reason, breakers=s.list_breakers(),
-                  report=report, attempts=attempts, last_download=age(last), counts=counts, disk=s.disk_space(), orphans=orphans)
+    breakers = s.list_breakers()
+    open_breakers = [row for row in breakers if row["state"] != "closed"]
+    disk = s.disk_space()
+    return render(
+        request, "overview_panel.html" if partial else "overview.html",
+        nav="overview", title="Overview", paused=paused, reason=reason,
+        breakers=breakers, open_breakers=open_breakers, failing_sources=failing_sources,
+        problem_cookies=problem_cookies, report=report, attempts=attempts,
+        last_download=age(last), counts=counts, source_stats=source_stats,
+        library_size=fmt_bytes(library_bytes), disk=disk,
+        disk_state_free=fmt_bytes(disk["state"]), disk_output_free=fmt_bytes(disk["output"]),
+        pacing=s.effective_pacing(), pacing_stats=s.pacing_stats(),
+        downloading=downloading, up_next=up_next, recent_ready=recent_ready, orphans=orphans,
+    )
 
 
 @router.get("")
