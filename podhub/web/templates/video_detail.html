@@ -1,40 +1,90 @@
 {% extends "base.html" %}
 {% from "macros.html" import action, attempts_table with context %}
+{% block page_head %}
+<header class="page-head">
+  <a class="breadcrumb" href="/admin/videos">← Back to Videos &amp; Queue</a>
+  <h1>{{ title }}</h1>
+</header>
+{% endblock %}
 {% block content %}
 {% set url = '/admin/videos/' ~ video.video_id %}
 <section class="panel stack">
-  <dl>
-    <dt>Video</dt><dd><a href="https://www.youtube.com/watch?v={{ video.video_id }}" rel="noreferrer">{{ video.video_id }}</a></dd>
-    <dt>Status</dt><dd>{{ display_status }}</dd><dt>Priority</dt><dd>{{ video.priority }}</dd>
-    <dt>Published</dt><dd>{{ video.published_at or '—' }}</dd>
-    <dt>Duration</dt><dd>{{ video.media_duration_s or video.duration_s or '—' }} seconds</dd>
-    <dt>Availability</dt><dd>{{ video.availability or '—' }}</dd>
-    <dt>Next attempt</dt><dd>{{ video.next_attempt_at or '—' }}</dd>
-    <dt>Give up at</dt><dd>{{ video.give_up_at or '—' }}</dd>
-    <dt>Last error</dt><dd>{{ video.last_error or '—' }}</dd>
-  </dl>
-  {% if video.description %}<details><summary>Description</summary><p class="wrap">{{ video.description }}</p></details>{% endif %}
-  <div class="actions">
-    {% if video.state == 'running' %}
-    {{ action(url,'stop','Stop',variant='danger') }}
-    {% elif has_wanted and video.state in ['pending', 'deferred'] %}
-    {{ action(url,'run_now','Run Now',variant='secondary') }}
-    {{ action(url,'stop','Stop',variant='danger') }}
-    {% elif has_wanted and video.state == 'failed' %}
-    {{ action(url,'retry','Retry',variant='secondary') }}
-    {{ action(url,'stop','Stop',variant='danger') }}
-    {% elif has_wanted and video.state == 'unavailable' %}
-    {{ action(url,'retry','Retry',variant='secondary') }}
-    {% elif not has_wanted and video.state != 'ready' and can_download %}
-    {{ action(url,'download','Download',variant='secondary') }}
-    {% endif %}
+  <div class="section-head">
+    <div class="status-meta">
+      <span class="badge status-pill {{ 'good' if display_status in ['Downloading', 'Ready'] else ('bad' if display_status == 'Failed' else ('warn' if display_status in ['Retrying', 'Upcoming', 'Unavailable'] else 'neutral')) }}">{{ display_status }}</span>
+      <span class="muted">Priority: {{ video.priority|priority_label }}</span>
+      <a class="meta-link mono" href="https://www.youtube.com/watch?v={{ video.video_id }}" target="_blank" rel="noreferrer">{{ video.video_id }} ↗</a>
+    </div>
+    <div class="actions">
+      {% if video.state == 'running' %}
+      {{ action(url, 'stop', 'Stop', variant='danger', title_text='Cancel the active download and skip this video') }}
+      {% elif has_wanted and video.state in ['pending', 'deferred'] %}
+      {{ action(url, 'run_now', 'Run Now', variant='secondary', title_text='Move to high priority and clear any retry delay') }}
+      {{ action(url, 'stop', 'Stop', variant='danger', title_text='Remove from queue and skip this video') }}
+      {% elif has_wanted and video.state == 'failed' %}
+      {{ action(url, 'retry', 'Retry', variant='secondary', title_text='Re-queue this video immediately with high priority') }}
+      {{ action(url, 'stop', 'Stop', variant='danger', title_text='Remove from Failed and skip this video') }}
+      {% elif has_wanted and video.state == 'unavailable' %}
+      {{ action(url, 'retry', 'Retry', variant='secondary', title_text='Re-check availability and re-queue for download') }}
+      {% elif not has_wanted and video.state != 'ready' and can_download %}
+      {{ action(url, 'download', 'Download', variant='secondary', title_text='Queue this video for download now') }}
+      {% endif %}
+    </div>
   </div>
+
+  {% if video.last_error %}
+  <div class="callout warn-callout">
+    <p class="warn-text wrap"><strong>Last error:</strong> {{ video.last_error }}</p>
+  </div>
+  {% endif %}
+
+  <dl class="detail-grid compact-grid">
+    <div><dt>Published</dt><dd>{{ video.published_at|fmt_time if video.published_at else '—' }}</dd></div>
+    <div><dt>Duration</dt><dd class="mono">{% if video.media_duration_s or video.duration_s %}{{ (video.media_duration_s or video.duration_s)|fmt_duration }} ({{ video.media_duration_s or video.duration_s }}s){% else %}—{% endif %}</dd></div>
+    <div><dt>File size</dt><dd class="mono">{{ video.media_bytes|fmt_bytes if video.media_bytes else '—' }}</dd></div>
+    <div><dt>Availability</dt><dd>{{ video.availability|human_code if video.availability else 'Public / unknown' }}</dd></div>
+    <div><dt>Next attempt</dt><dd class="mono">{{ video.next_attempt_at|fmt_time if video.next_attempt_at else '—' }}</dd></div>
+    <div><dt>Give up at</dt><dd class="mono">{{ video.give_up_at|fmt_time if video.give_up_at else '—' }}</dd></div>
+  </dl>
+
+  {% if video.description %}
+  <details class="sub-disclosure">
+    <summary>Video description</summary>
+    <p class="wrap description-body">{{ video.description }}</p>
+  </details>
+  {% endif %}
 </section>
-<section class="panel">
-  <h2>Source folders</h2>
-  {% for row in folders %}
-  <p><a href="/admin/sources/{{ row.id }}">{{ row.title }}</a> · <code>{{ row.entry_media_path or row.slug ~ '/' }}</code> · {{ row.state }}</p>
-  {% else %}<p>No linked sources.</p>{% endfor %}
+
+<section class="panel stack">
+  <div>
+    <h2>Source folders</h2>
+    <p class="panel-desc">Subscriptions linked to this video and its file path on disk.</p>
+  </div>
+  {% if folders %}
+  <ul class="feed-list">
+    {% for row in folders %}
+    <li>
+      <div class="feed-main">
+        <a href="/admin/sources/{{ row.id }}">{{ row.title }}</a>
+        <span class="badge {{ 'good' if row.state == 'published' else ('warn' if row.state in ['filtered', 'retiring'] else 'neutral') }}">{{ row.state }}</span>
+      </div>
+      <div class="feed-meta muted">
+        <code>{{ row.entry_media_path or row.slug ~ '/' }}</code>
+        {% if row.filter_reason %} · {{ row.filter_reason }}{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty-note muted">No linked sources.</p>
+  {% endif %}
 </section>
-<section class="panel"><h2>Attempt timeline</h2>{{ attempts_table(attempts, true) }}</section>
+
+<section class="panel stack">
+  <div>
+    <h2>Attempt timeline</h2>
+    <p class="panel-desc">Full history of probe and download attempts for this video.</p>
+  </div>
+  {{ attempts_table(attempts, true) }}
+</section>
 {% endblock %}

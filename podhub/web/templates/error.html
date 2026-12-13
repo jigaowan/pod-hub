@@ -1,5 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
+<section class="panel alert-panel stack">
   {% include "error_fragment.html" %}
-  <p><a href="/admin">Return to Overview</a></p>
+  <div class="actions">
+    <a class="button secondary" href="/admin">← Return to Overview</a>
+  </div>
+</section>
 {% endblock %}

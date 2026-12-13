@@ -1,47 +1,110 @@
 {% extends "base.html" %}
-{% from "macros.html" import action, rss_input, profile_select, filter_fields with context %}
+{% from "macros.html" import action, profile_select, filter_fields with context %}
 {% block content %}
-<section class="panel">
-  <h2>Add Source</h2>
-  <form method="post" action="/admin/sources/preview" hx-post="/admin/sources/preview" hx-target="#preview" hx-swap="innerHTML" class="stack">
+<section class="panel stack">
+  <div>
+    <h2>Add Source</h2>
+    <p class="panel-desc">Subscribe to a YouTube channel or playlist, or create a manual collection to add individual videos.</p>
+  </div>
+  <form method="post" action="/admin/sources/preview" hx-post="/admin/sources/preview" hx-target="#preview" hx-swap="innerHTML" hx-indicator="#preview-loading" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="form-grid">
-      <label>YouTube URL, handle, ID or collection name
-        <input name="source_input" value="{{ value or '' }}" required>
-      </label>
-      <label>Kind
-        <select name="kind">
-          {% for key, label in [('', 'Detect automatically'), ('channel','Channel'),('playlist','Playlist'),('manual','Manual collection')] %}
-          <option value="{{ key }}" {% if selected == key %}selected{% endif %}>{{ label }}</option>
-          {% endfor %}
-        </select>
-      </label>
-      {{ profile_select(cookies, profile) }}
+    <div class="form-grid add-source-grid">
+      <div class="field-block field-wide">
+        <label>YouTube URL, handle, ID, or collection name
+          <input name="source_input" value="{{ value or '' }}" placeholder="https://youtube.com/@channel, @handle, playlist URL, or collection name" required>
+        </label>
+        <p class="field-hint">Paste any channel/playlist URL or @handle. For a manual collection, enter a name and choose Manual collection.</p>
+      </div>
+      <div class="field-block">
+        <label>Source type
+          <select name="kind">
+            {% for key, label in [
+              ('', 'Detect automatically'),
+              ('channel', 'Channel'),
+              ('playlist', 'Playlist'),
+              ('manual', 'Manual collection')
+            ] %}
+            <option value="{{ key }}" {% if selected == key %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <p class="field-hint">Leave on automatic unless creating a manual collection.</p>
+      </div>
+      {{ profile_select(cookies, profile, 'Optional — only needed for members-only or age-restricted videos.') }}
     </div>
-    <details><summary>Initial filters</summary><div class="settings-groups">{{ filter_fields(policy) }}</div></details>
-    <button class="fit">Preview</button>
+    <details class="sub-disclosure">
+      <summary>Initial filters &amp; history options (optional)</summary>
+      <div class="settings-groups two-col">{{ filter_fields(policy) }}</div>
+    </details>
+    <div class="actions">
+      <button class="fit" title="Fetch source details and preview which recent videos match your filters">Preview Source</button>
+      <span id="preview-loading" class="htmx-indicator muted">Fetching preview from YouTube…</span>
+    </div>
   </form>
   <div id="preview" aria-live="polite">{% if preview %}{% include "source_preview.html" %}{% endif %}</div>
 </section>
-<section class="panel">
-  <h2>Subscriptions</h2>
-  <div class="table-scroll"><table>
-    <thead><tr><th>Source</th><th>Kind / Folder</th><th>Status</th><th>Last check (UTC)</th><th>Published / Wanted / Failed</th><th>RSS</th><th>Actions</th></tr></thead>
+
+<section class="panel stack">
+  <div class="section-head">
+    <div>
+      <h2>Subscriptions ({{ sources|length }})</h2>
+      <p class="panel-desc">Each source generates a private RSS feed URL you can add to any podcast app.</p>
+    </div>
+    {% if sources %}
+    <a class="button secondary" href="/admin/export/opml" title="Download all enabled feeds as an OPML file to import into your podcast app">Export OPML</a>
+    {% endif %}
+  </div>
+  <div class="table-scroll"><table class="responsive-table sources-table">
+    <thead><tr>
+      <th scope="col">Source</th>
+      <th scope="col">Status</th>
+      <th scope="col">Episodes</th>
+      <th scope="col">Last check</th>
+      <th scope="col">Actions</th>
+    </tr></thead>
     <tbody>
       {% for row in sources %}
+      {% set feed_href = base_url ~ '/feeds/' ~ row.feed_token ~ '.xml' %}
       <tr>
-        <td><a href="/admin/sources/{{ row.id }}">{{ row.title }}</a></td>
-        <td>{{ row.kind }}<br><code>{{ row.slug }}/</code></td>
-        <td>{{ 'Paused' if not row.enabled else (row.last_error_category or 'Enabled') }}</td>
-        <td>{{ row.last_checked_at[:19]|replace('T',' ') if row.last_checked_at else '—' }}</td>
-        <td>{{ row.published_count or 0 }} / {{ row.wanted_count or 0 }} / {{ row.failed_count or 0 }}</td>
-        <td>{{ rss_input(base_url ~ '/feeds/' ~ row.feed_token ~ '.xml', row.id) }}</td>
-        <td class="actions">
-          {% if row.kind != 'manual' %}{{ action('/admin/sources/' ~ row.id,'sync','Sync Now','from_list','yes','secondary') }}{% endif %}
-          {{ action('/admin/sources/' ~ row.id, 'pause' if row.enabled else 'resume', 'Pause' if row.enabled else 'Resume','from_list','yes','secondary') }}
+        <td data-label="Source" class="cell-primary">
+          <a class="row-title" href="/admin/sources/{{ row.id }}">{{ row.title }}</a>
+          <div class="row-sub muted">
+            <span class="kind-tag">{{ row.kind }}</span>
+            <code>{{ row.slug }}/</code>
+          </div>
+        </td>
+        <td data-label="Status">
+          {% if not row.enabled %}
+          <span class="badge warn">Paused</span>
+          {% elif row.last_error_category %}
+          <span class="badge bad" title="{{ row.last_error_message or '' }}">{{ row.last_error_category|human_code }}</span>
+          {% else %}
+          <span class="badge good">Enabled</span>
+          {% endif %}
+        </td>
+        <td data-label="Episodes" class="stats-cell">
+          <span class="stat-chip" title="Published episodes in RSS feed"><strong>{{ row.published_count or 0 }}</strong> ready</span>
+          <span class="stat-chip" title="Queued or downloading episodes"><strong>{{ row.wanted_count or 0 }}</strong> queued</span>
+          {% if row.failed_count %}<span class="stat-chip warn-text" title="Failed downloads needing attention"><strong>{{ row.failed_count }}</strong> failed</span>{% endif %}
+        </td>
+        <td data-label="Last check" class="nowrap">
+          {% if row.last_checked_at %}
+          <span title="{{ row.last_checked_at[:19]|replace('T',' ') }} UTC">{{ row.last_checked_at|fmt_age }}</span>
+          {% else %}
+          <span class="muted">{{ 'Manual' if row.kind == 'manual' else 'Never' }}</span>
+          {% endif %}
+        </td>
+        <td data-label="Actions" class="actions">
+          <button class="secondary copy" type="button" data-copy-text="{{ feed_href }}" title="Copy private RSS feed URL to clipboard">Copy RSS</button>
+          {% if row.kind != 'manual' and row.enabled %}
+          {{ action('/admin/sources/' ~ row.id, 'sync', 'Sync Now', 'from_list', 'yes', 'secondary', title_text='Check YouTube for new videos right away') }}
+          {% endif %}
+          {{ action('/admin/sources/' ~ row.id, 'pause' if row.enabled else 'resume', 'Pause' if row.enabled else 'Resume', 'from_list', 'yes', 'secondary', title_text='Pause automatic checks and downloads for this source' if row.enabled else 'Resume automatic checks and downloads for this source') }}
         </td>
       </tr>
-      {% else %}<tr><td colspan="7">No subscriptions yet.</td></tr>{% endfor %}
+      {% else %}
+      <tr class="empty-row"><td colspan="5" class="muted">No subscriptions yet. Paste a YouTube channel or playlist URL above to get started.</td></tr>
+      {% endfor %}
     </tbody>
   </table></div>
 </section>

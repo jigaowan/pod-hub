@@ -126,7 +126,9 @@ class Services:
     def source_episodes(self, source_id: int, *, page: int = 1) -> tuple[list[sqlite3.Row], bool]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                """SELECT e.*,v.title,v.state AS video_state,v.published_at AS episode_date
+                """SELECT e.*,v.title,v.state AS video_state,v.published_at AS episode_date,
+                          coalesce(v.media_duration_s, v.duration_s) AS duration_s,
+                          v.media_bytes,v.attempt_count,v.next_attempt_at
                    FROM source_entries e JOIN videos v USING(video_id) WHERE e.source_id=?
                    ORDER BY coalesce(v.published_at,e.discovered_at) DESC, e.video_id LIMIT 101 OFFSET ?""",
                 (source_id, (page - 1) * 100),

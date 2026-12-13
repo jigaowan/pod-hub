@@ -4,63 +4,86 @@
 <div id="overview-panel" hx-get="/admin/status" hx-trigger="every 15s" hx-swap="outerHTML">
   <section class="panel status-line" aria-label="Service status">
     <div class="status-meta">
-      <strong class="badge {{ 'good' if state == 'running' else 'warn' }}">{{ state|capitalize }}</strong>
-      <span class="muted">Today: {{ pacing_stats.today_total }} downloads · History {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }}</span>
+      <strong class="badge status-pill {{ 'good' if state == 'running' else ('bad' if state == 'blocked' else 'warn') }}">{{ state|capitalize }}</strong>
+      <span class="muted">Today: <strong class="ink">{{ pacing_stats.today_total }}</strong> downloads · History backfill <strong class="ink">{{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }}</strong></span>
       {% if dispatch_status.summary %}<span class="warn-text">{{ dispatch_status.summary }}</span>{% endif %}
     </div>
     <div class="actions">
-      <a class="button secondary" href="/admin/export/opml">OPML</a>
-      {{ action('/admin/system', 'resume' if paused else 'pause', 'Resume' if paused else 'Pause', variant='secondary') }}
+      <a class="button secondary" href="/admin/export/opml" title="Download all enabled subscriptions as an OPML file to import into your podcast app">Export OPML</a>
+      {{ action('/admin/system', 'resume' if paused else 'pause', 'Resume All' if paused else 'Pause All', variant='secondary', title_text='Resume automatic checks and downloads across all sources' if paused else 'Pause automatic checks and downloads across all sources') }}
     </div>
   </section>
 
   {% set has_alerts = open_breakers or failing_sources or problem_cookies or report.error or orphans %}
   {% if has_alerts %}
   <section class="panel alert-panel stack" aria-label="Attention needed">
-    <h2>Attention needed</h2>
+    <div class="section-head">
+      <div>
+        <h2>Attention needed</h2>
+        <p class="panel-desc">Items below may prevent new episodes from downloading.</p>
+      </div>
+    </div>
     {% for row in open_breakers %}
     <div class="alert-item">
-      <div>
-        <strong>Breaker · {{ row.key }}</strong>
-        <span class="badge warn">{{ row.state|replace('_',' ') }}</span>
-        {% if row.reason_message %}<span class="wrap">{{ row.reason_message }}</span>{% endif %}
-        {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
-        <span class="muted">Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC</span>
-        {% endif %}
-        {% if row.state == 'open' and row.open_until %}
-        <span class="muted">Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC</span>
-        {% elif row.state == 'half_open' %}
-        <span class="muted">Waiting for a successful probe</span>
+      <div class="alert-body">
+        <div class="alert-title">
+          <strong>{% if row.key == 'local' %}Local health check{% elif row.key == 'global' %}Global rate-limit cooldown{% else %}Breaker · {{ row.key }}{% endif %}</strong>
+          <span class="badge bad">{{ row.state|replace('_',' ') }}</span>
+        </div>
+        {% if row.reason_message %}<p class="alert-detail wrap">{{ row.reason_message }}</p>{% endif %}
+        <p class="alert-meta muted">
+          {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
+          Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC
+          {% endif %}
+          {% if row.state == 'open' and row.open_until %}
+          Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC
+          {% elif row.state == 'half_open' %}
+          Waiting for a successful probe
+          {% endif %}
+        </p>
+      </div>
+      <div class="alert-actions">
+        {% if row.key == 'local' %}
+        {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary', title_text='Re-verify yt-dlp, FFmpeg, JS runtime, and disk space') }}
+        {% else %}
+        {{ action('/admin/system', 'reset', 'Reset Cooldown', 'key', row.key, 'secondary', title_text='Clear this circuit breaker and allow downloads to retry immediately') }}
         {% endif %}
       </div>
-      {% if row.key == 'local' %}
-      {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
-      {% else %}
-      {{ action('/admin/system', 'reset', 'Reset', 'key', row.key, 'secondary') }}
-      {% endif %}
     </div>
     {% endfor %}
     {% for row in problem_cookies %}
     <div class="alert-item">
-      <div><strong>Cookie · {{ row.name }}</strong> <span class="badge warn">{{ row.status }}</span></div>
-      <a class="button secondary" href="/admin/cookies">Manage Cookies</a>
+      <div class="alert-body">
+        <div class="alert-title">
+          <strong>Cookie · {{ row.name }}</strong>
+          <span class="badge {{ 'bad' if row.status == 'expired' else 'warn' }}">{{ row.status }}</span>
+        </div>
+        <p class="alert-meta muted">YouTube session cookies may have expired. Validate or upload fresh cookies in Settings.</p>
+      </div>
+      <div class="alert-actions">
+        <a class="button secondary" href="/admin/cookies">Manage Cookies</a>
+      </div>
     </div>
     {% endfor %}
     {% for row in failing_sources %}
     <div class="alert-item">
-      <div>
-        <strong><a href="/admin/sources/{{ row.id }}">{{ row.title }}</a></strong>
-        <span class="badge warn">{{ row.consecutive_failures }} failures</span>
-        {% if row.last_error_message %}<span class="muted wrap">{{ row.last_error_message }}</span>{% endif %}
+      <div class="alert-body">
+        <div class="alert-title">
+          <strong><a href="/admin/sources/{{ row.id }}">{{ row.title }}</a></strong>
+          <span class="badge warn">{{ row.consecutive_failures }} failures</span>
+        </div>
+        {% if row.last_error_message %}<p class="alert-detail muted wrap">{{ row.last_error_message }}</p>{% endif %}
       </div>
-      <a class="button secondary" href="/admin/sources/{{ row.id }}">Inspect</a>
+      <div class="alert-actions">
+        <a class="button secondary" href="/admin/sources/{{ row.id }}">Inspect Source</a>
+      </div>
     </div>
     {% endfor %}
     {% if report.error %}
     <p role="status" class="warn-text"><strong>Doctor check:</strong> {{ report.error }}</p>
     {% endif %}
     {% if orphans %}
-    <details><summary>{{ orphans|length }} unregistered audio files in output directory</summary><ul>
+    <details><summary>{{ orphans|length }} unregistered audio files in output directory</summary><ul class="orphan-list">
       {% for path in orphans[:50] %}<li><code>{{ path }}</code></li>{% endfor %}
     </ul></details>
     {% endif %}
@@ -94,42 +117,38 @@
     <section class="panel stack">
       <div class="section-head">
         <h2>Now &amp; Next</h2>
-        <a href="/admin/videos?status=queue">Open queue</a>
+        <a class="section-link" href="/admin/videos?status=queue">Open queue →</a>
       </div>
-      {% if downloading %}
+      {% if downloading or up_next %}
       <ul class="feed-list">
         {% for row in downloading %}
         <li>
           <div class="feed-main">
-            <span class="badge good">Downloading</span>
+            <span class="badge good status-pill">Downloading</span>
             <a href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a>
           </div>
           <div class="feed-meta muted">{{ row.source_title or 'Unlinked' }} · started {{ row.elapsed }}</div>
         </li>
         {% endfor %}
-      </ul>
-      {% endif %}
-      {% if up_next %}
-      <ul class="feed-list">
         {% for row in up_next %}
         <li>
           <div class="feed-main">
-            <span class="badge">{{ 'Upcoming' if row.state == 'deferred' else ('Retrying' if (row.attempt_count or row.next_attempt_at) else ('History' if row.priority <= 10 else 'Queued')) }}</span>
+            <span class="badge {{ 'warn' if (row.attempt_count or row.next_attempt_at or row.state == 'deferred') else 'neutral' }}">{{ 'Upcoming' if row.state == 'deferred' else ('Retrying' if (row.attempt_count or row.next_attempt_at) else ('History' if row.priority <= 10 else 'Queued')) }}</span>
             <a href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a>
           </div>
           <div class="feed-meta muted">{{ row.source_title or 'Unlinked' }}{% if row.next_attempt_at %} · next {{ row.next_attempt_at[:19]|replace('T',' ') }} UTC{% endif %}</div>
         </li>
         {% endfor %}
       </ul>
-      {% elif not downloading %}
-      <p class="muted">No active or queued downloads right now.</p>
+      {% else %}
+      <p class="empty-note muted">No active or queued downloads right now.</p>
       {% endif %}
     </section>
 
     <section class="panel stack">
       <div class="section-head">
         <h2>Recently Downloaded</h2>
-        <a href="/admin/videos?status=ready">All episodes</a>
+        <a class="section-link" href="/admin/videos?status=ready">All episodes →</a>
       </div>
       {% if recent_ready %}
       <ul class="feed-list">
@@ -144,34 +163,38 @@
         {% endfor %}
       </ul>
       {% else %}
-      <p class="muted">No completed episodes yet.</p>
+      <p class="empty-note muted">No completed episodes yet.</p>
       {% endif %}
     </section>
   </div>
 
   <section class="panel stack">
     <div class="section-head">
-      <h2>System Health</h2>
-      {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
+      <div>
+        <h2>System Health</h2>
+        <p class="panel-desc">Verifies yt-dlp, FFmpeg, JS runtime, and available disk space.</p>
+      </div>
+      {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary', title_text='Check yt-dlp, FFmpeg, JS runtime, and disk free space now') }}
     </div>
     {% set warnings = dispatch_status.extraction_warnings %}
     {% if warnings %}
-    <p class="warn-text wrap">Non-blocking JS/extraction warnings in {{ warnings.count }} recent attempts.
-      Latest {{ warnings.latest_at[:19]|replace('T',' ') }} UTC · {{ warnings.sample }}
-      Consider updating yt-dlp and yt-dlp-ejs.</p>
+    <div class="callout warn-callout">
+      <p class="warn-text"><strong>Non-blocking JS/extraction warnings</strong> in {{ warnings.count }} recent attempts. Latest {{ warnings.latest_at[:19]|replace('T',' ') }} UTC · <code>{{ warnings.sample }}</code>. Consider updating yt-dlp and yt-dlp-ejs.</p>
+    </div>
     {% endif %}
     <dl class="health-grid">
-      <div><dt>yt-dlp</dt><dd>{{ report.ytdlp_version or 'Unchecked' }}</dd></div>
-      <div><dt>FFmpeg</dt><dd>{{ report.ffmpeg_version or 'Unchecked' }}</dd></div>
-      <div><dt>JS runtime</dt><dd>{{ report.js_runtime_version or report.js_runtime or '—' }}</dd></div>
-      <div><dt>Disk free</dt><dd>{{ disk_state_free }} state · {{ disk_output_free }} output</dd></div>
-      <div><dt>Last download</dt><dd>{{ last_download }}</dd></div>
-      <div><dt>Circuit breakers</dt><dd>{% if open_breakers %}<span class="warn-text">{{ open_breakers|length }} open</span>{% else %}All healthy ({{ breakers|length }}){% endif %}</dd></div>
+      <div class="health-item"><dt>yt-dlp</dt><dd class="mono">{{ report.ytdlp_version or 'Unchecked' }}</dd></div>
+      <div class="health-item"><dt>FFmpeg</dt><dd class="mono">{{ report.ffmpeg_version or 'Unchecked' }}</dd></div>
+      <div class="health-item"><dt>JS runtime</dt><dd class="mono">{{ report.js_runtime_version or report.js_runtime or '—' }}</dd></div>
+      <div class="health-item"><dt>Disk free</dt><dd>{{ disk_state_free }} state · {{ disk_output_free }} output</dd></div>
+      <div class="health-item"><dt>Last download</dt><dd>{{ last_download }}</dd></div>
+      <div class="health-item"><dt>Circuit breakers</dt><dd>{% if open_breakers %}<span class="warn-text">{{ open_breakers|length }} open</span>{% else %}<span class="good-text">All healthy ({{ breakers|length }})</span>{% endif %}</dd></div>
     </dl>
   </section>
 
   <details class="panel">
     <summary>Recent attempts ({{ attempts|length }})</summary>
+    <p class="panel-desc">Latest discovery, download, cookie check, and doctor runs.</p>
     {{ attempts_table(attempts) }}
   </details>
 </div>

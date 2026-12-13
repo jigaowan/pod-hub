@@ -1,39 +1,89 @@
 {% extends "base.html" %}
 {% from "macros.html" import action, rss_input, filter_fields, profile_select, pagination with context %}
+{% block page_head %}
+<header class="page-head">
+  <a class="breadcrumb" href="/admin/sources">← Back to Sources</a>
+  <h1>{{ title }}</h1>
+</header>
+{% endblock %}
 {% block content %}
 {% set url = '/admin/sources/' ~ source.id %}
 <section class="panel stack">
   <div class="section-head">
-    <div><span class="badge {{ 'good' if source.enabled else 'warn' }}">{{ 'Enabled' if source.enabled else 'Paused' }}</span> {{ source.kind }} · <code>{{ source.slug }}/</code></div>
-    <div class="actions">
-      {% if source.kind != 'manual' %}{{ action(url,'sync','Sync Now',variant='secondary') }}{% endif %}
-      {{ action(url,'pause' if source.enabled else 'resume','Pause' if source.enabled else 'Resume',variant='secondary') }}
+    <div class="status-meta">
+      <span class="badge status-pill {{ 'good' if source.enabled else 'warn' }}">{{ 'Enabled' if source.enabled else 'Paused' }}</span>
+      <span class="kind-tag">{{ source.kind }}</span>
+      <code title="Output folder on disk">{{ source.slug }}/</code>
+      {% if source.url %}<a class="meta-link" href="{{ source.url }}" target="_blank" rel="noreferrer">Open on YouTube ↗</a>{% endif %}
     </div>
+    <div class="actions">
+      {% if source.kind != 'manual' and source.enabled %}
+      {{ action(url, 'sync', 'Sync Now', variant='secondary', title_text='Check YouTube for new videos right away') }}
+      {% endif %}
+      {{ action(url, 'pause' if source.enabled else 'resume', 'Pause Source' if source.enabled else 'Resume Source', variant='secondary', title_text='Pause automatic checks and downloads for this source' if source.enabled else 'Resume automatic checks and downloads for this source') }}
+    </div>
+  </div>
+
+  <div class="source-meta-strip">
+    <span><strong>{{ source_counts.published }}</strong> published</span>
+    <span><strong>{{ source_counts.wanted }}</strong> queued</span>
+    {% if source_counts.failed %}<span class="warn-text"><strong>{{ source_counts.failed }}</strong> failed</span>{% endif %}
+    <span class="muted">Last checked: {% if source.last_checked_at %}<time datetime="{{ source.last_checked_at }}">{{ source.last_checked_at|fmt_age }}</time>{% else %}{{ 'Manual' if source.kind == 'manual' else 'Never' }}{% endif %}</span>
+  </div>
+
+  {% if source.last_error_message %}
+  <div class="callout warn-callout">
+    <p class="warn-text wrap"><strong>Last check error:</strong> {{ source.last_error_message }}</p>
+  </div>
+  {% endif %}
+
+  <div class="split source-identity-grid">
+    <form method="post" action="{{ url }}" class="stack-sm">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="source-title" class="field-title">Podcast title</label>
+      <div class="copy-row">
+        <input id="source-title" name="title" value="{{ source.title }}" required>
+        <button name="action" value="rename" class="secondary" title="Update the podcast show title shown in RSS feeds (does not rename disk folder)">Save Title</button>
+      </div>
+      <p class="field-hint">Display name in your podcast app. Changing it keeps your disk folder and RSS link unchanged.</p>
+    </form>
+
+    <div class="stack-sm">
+      <span class="field-title">Private Podcast RSS Feed</span>
+      {{ rss_input(rss, source.id) }}
+      <div class="rss-foot">
+        <p class="field-hint">Paste this URL into Apple Podcasts, Overcast, Pocket Casts, or AntennaPod.</p>
+        <button type="button" class="link-danger js-only" data-dialog="rotate-token" title="Replace the secret feed URL if it was leaked">Rotate RSS Token</button>
+      </div>
+      <noscript>{{ action(url, 'rotate', 'Rotate Token', variant='danger') }}</noscript>
+    </div>
+  </div>
+</section>
+
+{% if source.kind == 'manual' %}
+<section class="panel stack">
+  <div>
+    <h2>Add Single Video</h2>
+    <p class="panel-desc">Queue any individual YouTube video into this manual collection.</p>
   </div>
   <form method="post" action="{{ url }}" class="control-row">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Podcast title <input name="title" value="{{ source.title }}" required></label>
-    <button name="action" value="rename" class="secondary">Save Title</button>
-  </form>
-  {{ rss_input(rss, source.id) }}
-  {{ action(url,'rotate','Rotate Token',variant='secondary') }}
-  {% if source.last_error_message %}<p class="warn-text wrap">{{ source.last_error_message }}</p>{% endif %}
-</section>
-{% if source.kind == 'manual' %}
-<section class="panel">
-  <h2>Add Single Video</h2>
-  <form method="post" action="{{ url }}" class="control-row">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>YouTube video URL or ID <input name="video" required></label>
+    <label class="grow">YouTube video URL or ID
+      <input name="video" placeholder="https://www.youtube.com/watch?v=... or 11-character video ID" required>
+    </label>
     <button name="action" value="add-video">Add Video</button>
   </form>
 </section>
 {% endif %}
+
 <section class="panel stack">
-  <h2>Source settings</h2>
+  <div>
+    <h2>Source settings</h2>
+    <p class="panel-desc">Control which videos are downloaded, how long episodes are kept, and how the RSS feed is ordered.</p>
+  </div>
   <form method="post" action="{{ url }}" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="settings-groups">
+    <div class="settings-groups two-col">
       {{ filter_fields(policy) }}
       <fieldset class="setting-group">
         <legend>Retention</legend>
@@ -43,65 +93,161 @@
             <label class="field-sub">Max episodes <input name="keep_count" type="number" min="0" value="{{ policy.keep_count }}" required></label>
             <label class="field-sub">Max age (days) <input name="keep_days" type="number" min="0" value="{{ policy.keep_days }}" required></label>
           </div>
-          <p class="field-hint">0 = keep all episodes / keep forever.</p>
+          <p class="field-hint">Automatically removes oldest unpinned episodes from disk &amp; feed. Set to 0 to keep all episodes forever.</p>
         </div>
       </fieldset>
       <fieldset class="setting-group">
         <legend>Access &amp; Feed</legend>
-        {{ profile_select(cookies, source.cookie_profile_id) }}
+        {{ profile_select(cookies, source.cookie_profile_id, 'Assign a cookie profile if this source requires login or hits bot checks.') }}
         {% if source.kind in ['playlist', 'manual'] %}
-        <label>Feed order <select name="feed_order">
-          <option value="published_desc" {% if policy.feed_order == 'published_desc' %}selected{% endif %}>Newest published first</option>
-          <option value="playlist_serial" {% if policy.feed_order == 'playlist_serial' %}selected{% endif %}>Playlist serial</option>
-        </select></label>
+        <div class="field-block">
+          <label>Feed order
+            <select name="feed_order">
+              <option value="published_desc" {% if policy.feed_order == 'published_desc' %}selected{% endif %}>Newest published first</option>
+              <option value="playlist_serial" {% if policy.feed_order == 'playlist_serial' %}selected{% endif %}>Playlist serial (in order)</option>
+            </select>
+          </label>
+          <p class="field-hint">Use Playlist serial for courses, lectures, or audiobooks meant to play in order.</p>
+        </div>
         {% endif %}
       </fieldset>
     </div>
-    <button name="action" value="policy" class="fit">Save Settings</button>
+    <div class="actions">
+      <button name="action" value="policy" class="fit">Save Settings</button>
+    </div>
   </form>
 </section>
-<section class="panel">
-  <h2>Episodes</h2>
-  <div class="table-scroll"><table>
-    <thead><tr><th>Video</th><th>Entry</th><th>Video state</th><th>Actions</th></tr></thead>
+
+<section class="panel stack">
+  <div class="section-head">
+    <div>
+      <h2>Episodes</h2>
+      <p class="panel-desc">Pin published episodes to protect them from retention cleanup, or manually download archive videos.</p>
+    </div>
+  </div>
+  <div class="table-scroll"><table class="responsive-table episodes-table">
+    <thead><tr>
+      <th scope="col">Episode</th>
+      <th scope="col">Status</th>
+      <th scope="col">Duration</th>
+      <th scope="col">Actions</th>
+    </tr></thead>
     <tbody>
     {% for row in rows %}
       {% set episode_url = url ~ '/episodes/' ~ row.video_id %}
       <tr>
-        <td><a href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a></td>
-        <td>{{ row.state }}{% if row.pinned %} · Pinned{% endif %}{% if row.filter_reason %}<br>{{ row.filter_reason }}{% endif %}</td>
-        <td>{{ row.video_state }}</td>
-        <td class="actions">
+        <td data-label="Episode" class="cell-primary">
+          <a class="row-title" href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a>
+          {% if row.episode_date %}<div class="row-sub muted">Published {{ row.episode_date|fmt_date }}</div>{% endif %}
+        </td>
+        <td data-label="Status">
+          <div class="status-cell">
+            {% if row.state == 'published' %}
+              <span class="badge good">Published</span>
+              {% if row.pinned %}<span class="badge accent" title="Protected from automatic retention cleanup">Pinned</span>{% endif %}
+            {% elif row.state == 'wanted' %}
+              {% if row.video_state == 'running' %}<span class="badge good status-pill">Downloading</span>
+              {% elif row.video_state == 'failed' %}<span class="badge bad">Failed</span>
+              {% elif row.video_state == 'unavailable' %}<span class="badge warn">Unavailable</span>
+              {% elif row.video_state == 'deferred' %}<span class="badge warn">Upcoming</span>
+              {% elif row.attempt_count or row.next_attempt_at %}<span class="badge warn">Retrying</span>
+              {% else %}<span class="badge neutral">Queued</span>{% endif %}
+            {% elif row.state == 'candidate' %}
+              <span class="badge neutral">Archive</span>
+              <span class="row-sub muted">Not queued · click Download to fetch</span>
+            {% elif row.state == 'filtered' %}
+              {% if row.filter_reason == 'Skipped by administrator' %}
+                <span class="badge neutral">Skipped</span>
+              {% else %}
+                <span class="badge warn">Filtered</span>
+              {% endif %}
+              {% if row.filter_reason %}<span class="row-sub muted">{{ row.filter_reason }}</span>{% endif %}
+            {% elif row.state == 'retiring' %}
+              <span class="badge warn">Retiring</span>
+            {% elif row.state == 'evicted' %}
+              <span class="badge neutral">Removed</span>
+            {% else %}
+              <span class="badge neutral">{{ row.state }}</span>
+            {% endif %}
+          </div>
+        </td>
+        <td data-label="Duration" class="mono nowrap">{{ row.duration_s|fmt_duration if row.duration_s else '—' }}</td>
+        <td data-label="Actions" class="actions">
           {% if row.pinned and row.state not in ['retiring', 'evicted'] %}
-          {{ action(episode_url, 'unpin', 'Unpin', variant='secondary') }}
+          {{ action(episode_url, 'unpin', 'Unpin', variant='secondary', title_text='Allow retention policy to remove this episode when limits are reached') }}
           {% elif row.state == 'published' %}
-          {{ action(episode_url, 'pin', 'Pin', variant='secondary') }}
+          {{ action(episode_url, 'pin', 'Pin', variant='secondary', title_text='Keep permanently and exempt from automatic retention cleanup') }}
           {% endif %}
           {% if row.state == 'candidate' or (row.state == 'filtered' and row.filter_reason == 'Skipped by administrator') %}
-          {{ action(episode_url, 'download', 'Download', variant='secondary') }}
+          {{ action(episode_url, 'download', 'Download', variant='secondary', title_text='Queue this episode for download now') }}
           {% elif row.state == 'wanted' %}
-            {% if row.video_state in ['failed', 'unavailable'] %}{{ action(episode_url, 'retry', 'Retry', variant='secondary') }}{% endif %}
-            {{ action(episode_url, 'stop', 'Stop', variant='secondary') }}
+            {% if row.video_state in ['failed', 'unavailable'] %}{{ action(episode_url, 'retry', 'Retry', variant='secondary', title_text='Re-queue this episode immediately') }}{% endif %}
+            {{ action(episode_url, 'stop', 'Stop', variant='danger', title_text='Cancel download and skip this episode for this source') }}
           {% endif %}
         </td>
       </tr>
-    {% else %}<tr><td colspan="4">No episodes yet.</td></tr>{% endfor %}
+    {% else %}
+      <tr class="empty-row"><td colspan="4" class="muted">No episodes discovered yet.</td></tr>
+    {% endfor %}
     </tbody>
   </table></div>
   {{ pagination(page, more) }}
 </section>
-{% macro delete_form() %}
-<form method="post" action="{{ url }}" class="stack">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <label class="check"><input type="radio" name="files" value="keep" required> Keep files on disk</label>
-  <label class="check"><input type="radio" name="files" value="delete" required> Delete source folder on disk</label>
-  <button class="danger fit" name="action" value="delete">Delete Source</button>
-</form>
-{% endmacro %}
-<button class="danger js-only" data-dialog="delete-source">Delete Source</button>
-<dialog id="delete-source" aria-labelledby="delete-title">
-  <div class="section-head"><h2 id="delete-title">Delete {{ source.title }}</h2><form method="dialog"><button class="secondary">Cancel</button></form></div>
-  {{ delete_form() }}
+
+<section class="panel danger-zone">
+  <div class="section-head">
+    <div>
+      <h2>Danger Zone</h2>
+      <p class="panel-desc">Remove this subscription from Pod Hub. You can choose whether to keep or delete downloaded audio files on disk.</p>
+    </div>
+    <button class="danger js-only" type="button" data-dialog="delete-source">Delete Source</button>
+  </div>
+  <noscript>
+    <details class="sub-disclosure"><summary>Delete Source</summary>
+      <form method="post" action="{{ url }}" class="stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="check"><input type="radio" name="files" value="keep" required> Keep files on disk</label>
+        <label class="check"><input type="radio" name="files" value="delete" required> Delete source folder on disk</label>
+        <button class="danger fit" name="action" value="delete">Delete Source</button>
+      </form>
+    </details>
+  </noscript>
+</section>
+
+<dialog id="rotate-token" aria-labelledby="rotate-title">
+  <div class="stack">
+    <div class="section-head">
+      <h2 id="rotate-title">Rotate RSS Token?</h2>
+      <form method="dialog"><button class="secondary">Cancel</button></form>
+    </div>
+    <p>This generates a brand-new private RSS URL for <strong>{{ source.title }}</strong>. Any podcast app subscribed to the old URL will stop receiving updates until you re-subscribe with the new link.</p>
+    <div class="actions">
+      {{ action(url, 'rotate', 'Rotate RSS Token', variant='danger') }}
+    </div>
+  </div>
 </dialog>
-<noscript><details class="panel"><summary>Delete Source</summary>{{ delete_form() }}</details></noscript>
+
+<dialog id="delete-source" aria-labelledby="delete-title">
+  <div class="stack">
+    <div class="section-head">
+      <h2 id="delete-title">Delete {{ source.title }}</h2>
+      <form method="dialog"><button class="secondary">Cancel</button></form>
+    </div>
+    <p class="muted">Choose what to do with downloaded audio files in <code>{{ source.slug }}/</code>:</p>
+    <form method="post" action="{{ url }}" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="check-card">
+        <input type="radio" name="files" value="keep" required>
+        <span><strong>Keep files on disk</strong><small>Stop tracking this source, but leave existing audio files untouched.</small></span>
+      </label>
+      <label class="check-card">
+        <input type="radio" name="files" value="delete" required>
+        <span><strong>Delete source folder on disk</strong><small>Permanently remove the folder and all downloaded audio files for this source.</small></span>
+      </label>
+      <div class="actions">
+        <button class="danger fit" name="action" value="delete">Delete Source</button>
+      </div>
+    </form>
+  </div>
+</dialog>
 {% endblock %}

@@ -1,26 +1,58 @@
-<div class="preview">
-  <h3>{{ preview.identity.title }}</h3>
-  <p><code>{{ preview.identity.external_id }}</code></p>
-  {% if preview_cover %}
-  <img class="cover-preview" src="{{ preview_cover }}" alt="Source artwork" width="96" height="96" referrerpolicy="no-referrer">
-  {% endif %}
+<div class="preview stack">
+  <div class="preview-header">
+    {% if preview_cover %}
+    <img class="cover-preview" src="{{ preview_cover }}" alt="Source artwork" width="76" height="76" referrerpolicy="no-referrer">
+    {% endif %}
+    <div>
+      <h3>{{ preview.identity.title }}</h3>
+      <p class="muted mono">{{ preview.identity.external_id }}</p>
+    </div>
+  </div>
   {% if entries %}
-  <div class="table-scroll"><table>
-    <thead><tr><th>Video</th><th>Duration (seconds)</th><th>Filter result</th></tr></thead>
-    <tbody>
-    {% for item, reason in entries %}
-      <tr><td>{{ item.title or item.id }}</td><td>{{ item.duration or '—' }}</td><td>{{ 'Filtered · ' ~ reason if reason else 'Included' }}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table></div>
+  <div class="stack-sm">
+    <p class="field-hint">Sample of recent videos checked against your initial filters:</p>
+    <div class="table-scroll"><table class="responsive-table">
+      <thead><tr><th scope="col">Video</th><th scope="col">Duration</th><th scope="col">Filter result</th></tr></thead>
+      <tbody>
+      {% for item, reason in entries %}
+        <tr>
+          <td data-label="Video" class="cell-primary">{{ item.title or item.id }}</td>
+          <td data-label="Duration" class="mono nowrap">{{ item.duration|fmt_duration if item.duration else '—' }}</td>
+          <td data-label="Filter result">
+            {% if reason %}
+            <span class="badge warn">Filtered · {{ reason }}</span>
+            {% else %}
+            <span class="badge good">Included</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </div>
   {% endif %}
-  <form method="post" action="/admin/sources" class="control-row">
+  <form method="post" action="/admin/sources" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="ticket" value="{{ ticket }}">
-    <label>Podcast title <input name="title" value="{{ preview.identity.title }}" required></label>
-    <label>Folder name <input name="slug" value="{{ suggested_slug }}" aria-describedby="folder-name-hint"></label>
-    <label class="check"><input type="checkbox" name="fetch_history" {% if policy.fetch_history %}checked{% endif %}> Fetch history</label>
-    <button>Confirm &amp; Add</button>
+    <div class="form-grid">
+      <div class="field-block">
+        <label>Podcast title <input name="title" value="{{ preview.identity.title }}" required></label>
+        <p class="field-hint">Shown as the show title in your podcast app.</p>
+      </div>
+      <div class="field-block">
+        <label>Folder name <input name="slug" value="{{ suggested_slug }}" aria-describedby="folder-name-hint"></label>
+        <p id="folder-name-hint" class="field-hint">Output folder on disk (up to 120 UTF-8 bytes; leave blank to generate from title).</p>
+      </div>
+    </div>
+    <label class="check-card">
+      <input type="checkbox" name="fetch_history" {% if policy.fetch_history %}checked{% endif %}>
+      <span>
+        <strong>Fetch history</strong>
+        <small>Queue existing archive videos for download (paced by daily history limits). Leave unchecked to only download new uploads.</small>
+      </span>
+    </label>
+    <div class="actions">
+      <button>Confirm &amp; Add</button>
+    </div>
   </form>
-  <p id="folder-name-hint" class="muted">Use up to 120 UTF-8 bytes. Leave blank to generate the folder name from the podcast title.</p>
 </div>

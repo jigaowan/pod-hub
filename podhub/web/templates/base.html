@@ -15,18 +15,39 @@
 <header class="topbar">
   <div class="frame bar">
     <div class="brand-group">
-      <a class="brand" href="/admin">Pod Hub</a>
+      <a class="brand" href="/admin">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/>
+          <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/>
+          <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>
+          <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/>
+          <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>
+        </svg>
+        <span>Pod Hub</span>
+      </a>
       <span class="version" title="Pod Hub version">{{ app_version }}</span>
     </div>
-    <nav aria-label="Management">
-      {% for key, label, url in [('overview','Overview','/admin'),('sources','Sources','/admin/sources'),('videos','Videos & Queue','/admin/videos'),('cookies','Settings','/admin/cookies')] %}
-      <a href="{{ url }}" {% if nav == key %}aria-current="page"{% endif %}>{{ label }}</a>
+    <nav class="main-nav" aria-label="Management">
+      {% for key, label, short_label, url in [
+        ('overview','Overview','Overview','/admin'),
+        ('sources','Sources','Sources','/admin/sources'),
+        ('videos','Videos & Queue','Queue','/admin/videos'),
+        ('cookies','Settings','Settings','/admin/cookies')
+      ] %}
+      <a href="{{ url }}" {% if nav == key %}aria-current="page"{% endif %}>
+        <span class="nav-label-full">{{ label }}</span>
+        <span class="nav-label-short" aria-hidden="true">{{ short_label }}</span>
+      </a>
       {% endfor %}
     </nav>
   </div>
 </header>
 <main id="main" class="frame">
-  <h1>{{ title }}</h1>
+  {% block page_head %}
+  <header class="page-head">
+    <h1>{{ title }}</h1>
+  </header>
+  {% endblock %}
   {% block content %}{% endblock %}
 </main>
 </body>

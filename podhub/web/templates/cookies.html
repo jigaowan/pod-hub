@@ -6,100 +6,152 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% if row %}<input type="hidden" name="id" value="{{ row.id }}">{% endif %}
   <div class="form-grid">
-    <label>Name <input name="name" value="{{ row.name if row else '' }}" required></label>
-    <label>Note <input name="note" value="{{ row.note or '' if row else '' }}"></label>
+    <label>Profile name <input name="name" value="{{ row.name if row else '' }}" placeholder="e.g. Primary YouTube" required></label>
+    <label>Note (optional) <input name="note" value="{{ row.note or '' if row else '' }}" placeholder="Which account or purpose"></label>
   </div>
-  <label>Netscape cookie file contents <textarea name="contents" rows="5" required autocomplete="off" spellcheck="false"></textarea></label>
+  <label>Netscape cookie file contents
+    <textarea name="contents" rows="5" required autocomplete="off" spellcheck="false" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	..."></textarea>
+  </label>
+  <p class="field-hint">Stored privately on disk and never shown back in the UI. After updating, click Validate Cookie to re-enable affected sources.</p>
   <button name="action" value="save" class="fit">{{ 'Update Profile' if row else 'Create Profile' }}</button>
 </form>
 {% endmacro %}
 {% macro header_row(key='') %}
 <div class="control-row webhook-header">
-  <label>Key <input name="header_key" value="{{ key }}" spellcheck="false" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore></label>
-  <label>Value <input type="text" class="secret-input" name="header_value" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" data-1p-ignore data-lpignore="true" data-bwignore
+  <label>Header name <input name="header_key" value="{{ key }}" placeholder="e.g. Authorization" spellcheck="false" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore></label>
+  <label>Header value <input type="text" class="secret-input" name="header_value" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" data-1p-ignore data-lpignore="true" data-bwignore
     placeholder="{{ 'Saved — leave blank to keep' if key else 'Header value' }}"></label>
-  <button type="button" class="secondary js-only" data-remove-header>Remove</button>
+  <button type="button" class="secondary js-only" data-remove-header title="Remove this header row">Remove</button>
 </div>
 {% endmacro %}
-<section class="panel stack">
-  <h2>Notifications</h2>
-  {% if notify == 'saved' %}
-  <p role="status">Notification settings saved.</p>
-  {% elif notify == 'reset' %}
-  <p role="status">Notification defaults restored.</p>
-  {% elif notify == 'tested' and last_notify_test %}
-  <p role="status"><span class="badge {{ 'good' if last_notify_test.ok else 'warn' }}">{{ last_notify_test.message }}</span></p>
-  {% endif %}
-  <form method="post" action="/admin/cookies" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Webhook URL
-      <input name="webhook_url" type="url" value="{{ notify_url }}" placeholder="https://example.com/webhook">
-    </label>
-    <p class="field-hint">Only problems trigger alerts. Leave the URL blank to disable notifications.</p>
-    <h3>Custom Headers</h3>
-    <div data-header-rows class="stack">
-      {% for key in header_keys %}{{ header_row(key) }}{% endfor %}
-      {{ header_row() }}
-    </div>
-    <template id="header-row-template">{{ header_row() }}</template>
-    <button class="secondary fit js-only" type="button" data-add-header>Add Header</button>
-    <details{% if body_template %} open{% endif %}>
-      <summary>Custom JSON Body Template (optional)</summary>
-      <label>JSON object
-        <textarea name="webhook_body_template" rows="4" spellcheck="false"
-          placeholder='{% raw %}{"title": "{{title}}", "message": "{{message}}"}{% endraw %}'>{{ body_template }}</textarea>
-      </label>
-      <p class="field-hint">Use {% raw %}{{title}}, {{message}}, {{event}} and {{category}}{% endraw %} in string values.</p>
-    </details>
-    <div class="actions">
-      <button name="action" value="notify_save">Save Notifications</button>
-      <button class="secondary" name="action" value="notify_test" formnovalidate>Send Test Notification</button>
-      {% if has_notify_override %}
-      <button class="secondary" name="action" value="notify_reset" formnovalidate>Reset Defaults</button>
-      {% endif %}
-    </div>
-    <p class="field-hint">The test uses saved settings. Save any changes first.</p>
-  </form>
-</section>
+
 {% if validated in ['ok', 'failed'] %}
-<p role="status" class="panel">{{ 'Cookie validated.' if validated == 'ok' else 'Cookie validation failed. See Recent attempts on the Overview.' }}</p>
-{% endif %}
-<section class="panel stack">
-  <h2>Create Cookie Profile</h2>
-  <div class="help-box">
-    <strong>How to get YouTube cookies (Netscape format)</strong>
-    <ol>
-      <li>Open a private/incognito browser window and sign in to YouTube (a dedicated account is recommended).</li>
-      <li>Open <code>https://www.youtube.com/robots.txt</code> in the same tab so YouTube stops rotating session cookies on active pages.</li>
-      <li>Use a browser extension (e.g. <em>Get cookies.txt LOCALLY</em>) on that <code>youtube.com</code> tab to export <strong>only <code>youtube.com</code></strong> cookies in Netscape format.</li>
-      <li>Close the private window without signing out, paste the exported text below, save, then click <strong>Validate Cookie</strong>.</li>
-    </ol>
-  </div>
-  {{ editor() }}
+<section class="panel {{ 'good-panel' if validated == 'ok' else 'alert-panel' }}" role="status">
+  <strong>{{ 'Cookie validated.' if validated == 'ok' else 'Cookie validation failed. See Recent attempts on the Overview.' }}</strong>
 </section>
+{% endif %}
+
 <section class="panel stack">
-  <h2>Cookie profiles</h2>
+  <div>
+    <h2>Cookie profiles</h2>
+    <p class="panel-desc">Optional YouTube login cookies for age-restricted, members-only, or anti-bot protected videos. Assign profiles per source.</p>
+  </div>
   {% for row in rows %}
-  <article class="profile">
-    <div class="section-head"><h3>{{ row.name }}</h3><span class="badge {{ 'good' if row.status == 'active' else 'warn' }}">{{ row.status }}</span></div>
-    <dl>
-      <dt>Earliest expiry</dt><dd>{{ row.earliest_expiry or 'Session cookies' }}</dd>
-      <dt>Last success</dt><dd>{{ row.last_ok_at or '—' }}</dd>
-      <dt>Last failure</dt><dd>{{ row.last_fail_at or '—' }}</dd>
+  <article class="profile stack-sm">
+    <div class="section-head">
+      <div class="status-meta">
+        <h3>{{ row.name }}</h3>
+        <span class="badge {{ 'good' if row.status == 'active' else ('bad' if row.status == 'expired' else 'warn') }}">{{ row.status }}</span>
+        <span class="muted">Used by {{ cookie_usage.get(row.id, 0) }} {{ 'source' if cookie_usage.get(row.id, 0) == 1 else 'sources' }}</span>
+      </div>
+      {% if row.note %}<span class="muted">{{ row.note }}</span>{% endif %}
+    </div>
+    <dl class="detail-grid compact-grid">
+      <div><dt>Earliest expiry</dt><dd class="mono">{{ row.earliest_expiry|fmt_time if row.earliest_expiry else 'Session cookies' }}</dd></div>
+      <div><dt>Last success</dt><dd class="mono">{{ row.last_ok_at|fmt_time if row.last_ok_at else '—' }}</dd></div>
+      <div><dt>Last failure</dt><dd class="mono">{{ row.last_fail_at|fmt_time if row.last_fail_at else '—' }}</dd></div>
     </dl>
     <form method="post" action="/admin/cookies" class="control-row">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="id" value="{{ row.id }}">
-      <label>Test video URL (optional) <input name="video"></label>
-      <button name="action" value="validate" class="secondary">Validate Cookie</button>
+      <label class="grow">Test video URL (optional)
+        <input name="video" placeholder="Leave blank to test with a default public YouTube video">
+      </label>
+      <button name="action" value="validate" class="secondary" title="Probe YouTube with this cookie profile and reactivate auth-blocked videos on success">Validate Cookie</button>
     </form>
-    <details><summary>Update Profile</summary>{{ editor(row) }}</details>
-    <details><summary>Delete Profile</summary>{{ action('/admin/cookies','delete','Delete Profile','id',row.id,'danger') }}</details>
+    <div class="profile-disclosures">
+      <details class="sub-disclosure"><summary>Update Profile</summary>{{ editor(row) }}</details>
+      <details class="sub-disclosure"><summary class="danger-summary">Delete Profile</summary>
+        <p class="field-hint">Deleting removes the cookie file from disk and unlinks it from any sources.</p>
+        {{ action('/admin/cookies', 'delete', 'Delete Profile', 'id', row.id, 'danger') }}
+      </details>
+    </div>
   </article>
-  {% else %}<p>No cookie profiles.</p>{% endfor %}
+  {% else %}
+  <p class="empty-note muted">No cookie profiles configured yet. Most public channels work without cookies.</p>
+  {% endfor %}
+
+  <details class="sub-disclosure"{% if not rows %} open{% endif %}>
+    <summary>Create Cookie Profile</summary>
+    <div class="stack">
+      <details class="help-box">
+        <summary>How to export YouTube cookies (Netscape format)</summary>
+        <ol>
+          <li>Open a private/incognito browser window and sign in to YouTube (a dedicated account is recommended).</li>
+          <li>Open <code>https://www.youtube.com/robots.txt</code> in the same tab so YouTube stops rotating session cookies on active pages.</li>
+          <li>Use a browser extension (e.g. <em>Get cookies.txt LOCALLY</em>) on that <code>youtube.com</code> tab to export <strong>only <code>youtube.com</code></strong> cookies in Netscape format.</li>
+          <li>Close the private window without signing out, paste the exported text below, save, then click <strong>Validate Cookie</strong>.</li>
+        </ol>
+      </details>
+      {{ editor() }}
+    </div>
+  </details>
 </section>
+
 <section class="panel stack">
-  <div class="section-head"><h2>Effective configuration</h2><a class="button secondary" href="/admin/export/opml">Download OPML</a></div>
-  <pre>{{ config }}</pre>
+  <div>
+    <h2>Notifications</h2>
+    <p class="panel-desc">Send an HTTP webhook alert when problems happen (expired cookies, rate limits, or broken tools). Leave URL blank to disable.</p>
+  </div>
+  {% if notify == 'saved' %}
+  <div class="callout good-callout" role="status">Notification settings saved.</div>
+  {% elif notify == 'reset' %}
+  <div class="callout good-callout" role="status">Notification defaults restored.</div>
+  {% elif notify == 'tested' and last_notify_test %}
+  <div class="callout {{ 'good-callout' if last_notify_test.ok else 'warn-callout' }}" role="status">
+    <span class="badge {{ 'good' if last_notify_test.ok else 'warn' }}">{{ last_notify_test.message }}</span>
+  </div>
+  {% endif %}
+  <form method="post" action="/admin/cookies" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field-block">
+      <label>Webhook URL
+        <input name="webhook_url" type="url" value="{{ notify_url }}" placeholder="https://example.com/webhook">
+      </label>
+      <p class="field-hint">Only problems trigger alerts. Leave the URL blank to disable notifications.</p>
+    </div>
+    <div class="stack-sm">
+      <span class="field-title">Custom Headers (optional)</span>
+      <p class="field-hint">Add authentication tokens or custom HTTP headers (e.g. <code>Authorization: Bearer ...</code>). Saved values stay hidden.</p>
+      <div data-header-rows class="stack-sm">
+        {% for key in header_keys %}{{ header_row(key) }}{% endfor %}
+        {{ header_row() }}
+      </div>
+      <template id="header-row-template">{{ header_row() }}</template>
+      <button class="secondary fit js-only" type="button" data-add-header>+ Add Header</button>
+    </div>
+    <details{% if body_template %} open{% endif %}>
+      <summary>Custom JSON Body Template (optional)</summary>
+      <div class="stack-sm">
+        <label>JSON object
+          <textarea name="webhook_body_template" rows="4" spellcheck="false"
+            placeholder='{% raw %}{"title": "{{title}}", "message": "{{message}}"}{% endraw %}'>{{ body_template }}</textarea>
+        </label>
+        <p class="field-hint">Use {% raw %}<code>{{title}}</code>, <code>{{message}}</code>, <code>{{event}}</code>, and <code>{{category}}</code>{% endraw %} inside string values.</p>
+      </div>
+    </details>
+    <div class="actions">
+      <button name="action" value="notify_save">Save Notifications</button>
+      <button class="secondary" name="action" value="notify_test" formnovalidate title="Send a test alert using your currently saved webhook settings">Send Test Notification</button>
+      {% if has_notify_override %}
+      <button class="secondary" name="action" value="notify_reset" formnovalidate title="Restore notification settings from config file">Reset Defaults</button>
+      {% endif %}
+    </div>
+    <p class="field-hint">The test uses saved settings — click Save Notifications before testing changes.</p>
+  </form>
+</section>
+
+<section class="panel stack">
+  <div class="section-head">
+    <div>
+      <h2>Export &amp; System Configuration</h2>
+      <p class="panel-desc">Export your podcast subscriptions or inspect the active redacted service configuration.</p>
+    </div>
+    <a class="button secondary" href="/admin/export/opml" title="Download all enabled podcast feeds as an OPML file">Download OPML</a>
+  </div>
+  <details class="sub-disclosure">
+    <summary>Effective configuration (read-only JSON)</summary>
+    <pre class="config-dump">{{ config }}</pre>
+  </details>
 </section>
 {% endblock %}

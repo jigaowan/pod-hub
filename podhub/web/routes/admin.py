@@ -189,6 +189,45 @@ def fmt_duration(seconds: int | None) -> str:
     return f"{secs}s"
 
 
+def fmt_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    return f"{value[:16].replace('T', ' ')} UTC"
+
+
+def fmt_date(value: str | None) -> str:
+    if not value:
+        return "—"
+    return value[:10]
+
+
+def human_code(value: str | None) -> str:
+    if not value:
+        return "—"
+    return value.replace("_", " ")
+
+
+def priority_label(value: int | None) -> str:
+    if value is None:
+        return "—"
+    if value >= 90:
+        return f"High ({value})"
+    if value >= 40:
+        return f"Normal ({value})"
+    if value >= 20:
+        return f"Retry ({value})"
+    return f"History ({value})"
+
+
+templates.env.filters["fmt_age"] = age
+templates.env.filters["fmt_bytes"] = fmt_bytes
+templates.env.filters["fmt_duration"] = fmt_duration
+templates.env.filters["fmt_time"] = fmt_time
+templates.env.filters["fmt_date"] = fmt_date
+templates.env.filters["human_code"] = human_code
+templates.env.filters["priority_label"] = priority_label
+
+
 def overview(request: Request, *, partial: bool = False) -> Response:
     s: Services = request.app.state.services
     with s.db.connect() as conn:
@@ -377,8 +416,18 @@ def source_detail(request: Request, sid: int, page: int = Query(1, ge=1, le=1000
     s: Services = request.app.state.services
     source = s.source(sid)
     rows, more = s.source_episodes(sid, page=page)
+    with s.db.connect() as conn:
+        counts_row = conn.execute(
+            """SELECT coalesce(sum(e.state='published'), 0) AS published,
+                      coalesce(sum(e.state='wanted'), 0) AS wanted,
+                      coalesce(sum(e.state='wanted' AND v.state='failed'), 0) AS failed
+               FROM source_entries e LEFT JOIN videos v ON v.video_id=e.video_id
+               WHERE e.source_id=?""",
+            (sid,),
+        ).fetchone()
     return render(
         request, "source_detail.html", title=source["title"], nav="sources", source=source,
+        source_counts=dict(counts_row),
         policy=policy_for(source), rows=rows, page=page, more=more, cookies=s.cookies(),
         rss=feed_url(s.config.web.base_url, source["feed_token"]),
     )
@@ -426,17 +475,38 @@ def videos_page(request: Request, status: str = "queue", page: int = Query(1, ge
         raise ValueError("unknown video status")
     s: Services = request.app.state.services
     with s.db.connect() as conn:
+        raw_counts = dict(conn.execute(
+            """SELECT state,count(*) FROM videos v WHERE state='ready' OR EXISTS
+               (SELECT 1 FROM source_entries e WHERE e.video_id=v.video_id AND e.state='wanted') GROUP BY state""",
+        ).fetchall())
+        tab_counts = {
+            "queue": raw_counts.get("running", 0) + raw_counts.get("pending", 0) + raw_counts.get("deferred", 0),
+            "failed": raw_counts.get("failed", 0),
+            "unavailable": raw_counts.get("unavailable", 0),
+            "ready": raw_counts.get("ready", 0),
+        }
+        order_clause = (
+            "v.ready_at DESC, v.video_id DESC"
+            if status == "ready"
+            else "v.priority DESC, v.published_at IS NULL, v.published_at DESC, v.updated_at DESC, v.video_id"
+        )
+        source_entry_filter = "e.state='published'" if status == "ready" else "e.state='wanted'"
         rows = conn.execute(
-            f"""SELECT v.* FROM videos v WHERE {TABS[status][1]}
+            f"""SELECT v.*,
+                       (SELECT s.title FROM source_entries e JOIN sources s ON s.id=e.source_id
+                        WHERE e.video_id=v.video_id AND {source_entry_filter} ORDER BY s.id LIMIT 1) AS source_title,
+                       (SELECT s.id FROM source_entries e JOIN sources s ON s.id=e.source_id
+                        WHERE e.video_id=v.video_id AND {source_entry_filter} ORDER BY s.id LIMIT 1) AS source_id
+                FROM videos v WHERE {TABS[status][1]}
                 AND (v.state='ready' OR EXISTS (SELECT 1 FROM source_entries e
                 WHERE e.video_id=v.video_id AND e.state='wanted'))
-                ORDER BY v.priority DESC, v.published_at IS NULL, v.published_at DESC,
-                         v.updated_at DESC, v.video_id LIMIT 101 OFFSET ?""",
+                ORDER BY {order_clause} LIMIT 101 OFFSET ?""",
             ((page - 1) * 100,),
         ).fetchall()
         has_pacing_override = bool(get_meta(conn, "pacing_overrides"))
     return render(
         request, "videos.html", title="Videos & Queue", nav="videos", rows=rows[:100],
+        tab_counts=tab_counts,
         dispatch_status=s.dispatch_status(), tabs=TABS, status=status, page=page, more=len(rows) > 100,
         pacing=s.effective_pacing(), pacing_stats=s.pacing_stats(), has_pacing_override=has_pacing_override,
     )
@@ -519,7 +589,12 @@ async def video_action(request: Request, vid: str) -> Response:
 def cookies_page(request: Request, validated: str = "", notify: str = "") -> Response:
     s: Services = request.app.state.services
     settings = s.effective_notify()
+    with s.db.connect() as conn:
+        cookie_usage = dict(conn.execute(
+            "SELECT cookie_profile_id, count(*) FROM sources WHERE cookie_profile_id IS NOT NULL GROUP BY cookie_profile_id",
+        ).fetchall())
     return render(request, "cookies.html", title="Settings", nav="cookies", rows=s.cookies(),
+                  cookie_usage=cookie_usage,
                   notify_url=settings.webhook_url, header_keys=list(json.loads(settings.webhook_headers_json or "{}")),
                   body_template=settings.webhook_body_template, has_notify_override=s.has_notify_override(),
                   notify=notify, last_notify_test=s.last_notify_test(),

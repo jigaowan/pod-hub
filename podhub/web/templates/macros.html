@@ -1,34 +1,55 @@
-{% macro action(url, value, label, field='', field_value='', variant='') %}
+{% macro action(url, value, label, field='', field_value='', variant='', title_text='') %}
 <form method="post" action="{{ url }}" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% if field %}<input type="hidden" name="{{ field }}" value="{{ field_value }}">{% endif %}
-  <button name="action" value="{{ value }}" class="{{ variant }}">{{ label }}</button>
+  <button name="action" value="{{ value }}" class="{{ variant }}"{% if title_text %} title="{{ title_text }}"{% endif %}>{{ label }}</button>
 </form>
 {% endmacro %}
 
-{% macro rss_input(url, key) %}
+{% macro rss_input(url, key, label='Copy RSS URL') %}
 <div class="copy-row">
   <input id="feed-{{ key }}" type="url" aria-label="RSS feed URL" value="{{ url }}" readonly>
-  <button class="secondary copy" type="button" data-copy="feed-{{ key }}">Copy RSS URL</button>
+  <button class="secondary copy" type="button" data-copy="feed-{{ key }}" title="Copy private podcast RSS feed URL">{{ label }}</button>
 </div>
 {% endmacro %}
 
-{% macro profile_select(cookies, selected) %}
-<label>Cookie profile
-<select name="cookie_profile_id">
-  <option value="">None</option>
-  {% for row in cookies %}<option value="{{ row.id }}" {% if selected == row.id %}selected{% endif %}>{{ row.name }} ({{ row.status }})</option>{% endfor %}
-</select>
-</label>
+{% macro profile_select(cookies, selected, hint='') %}
+<div class="field-block">
+  <label>Cookie profile
+    <select name="cookie_profile_id">
+      <option value="">None (public videos only)</option>
+      {% for row in cookies %}<option value="{{ row.id }}" {% if selected == row.id %}selected{% endif %}>{{ row.name }} ({{ row.status }})</option>{% endfor %}
+    </select>
+  </label>
+  {% if hint %}<p class="field-hint">{{ hint }}</p>{% endif %}
+</div>
 {% endmacro %}
 
 {% macro filter_fields(policy) %}
 <fieldset class="setting-group">
   <legend>History &amp; Content</legend>
-  <div class="check-row">
-    <label class="check"><input type="checkbox" name="fetch_history" {% if policy.fetch_history %}checked{% endif %}> Fetch history</label>
-    <label class="check"><input type="checkbox" name="include_shorts" {% if policy.include_shorts %}checked{% endif %}> Include Shorts</label>
-    <label class="check"><input type="checkbox" name="include_live_archives" {% if policy.include_live_archives %}checked{% endif %}> Include live archives</label>
+  <div class="check-stack">
+    <label class="check-card">
+      <input type="checkbox" name="fetch_history" {% if policy.fetch_history %}checked{% endif %}>
+      <span>
+        <strong>Fetch history</strong>
+        <small>Download older archive videos automatically. When off, only new uploads are queued.</small>
+      </span>
+    </label>
+    <label class="check-card">
+      <input type="checkbox" name="include_shorts" {% if policy.include_shorts %}checked{% endif %}>
+      <span>
+        <strong>Include Shorts</strong>
+        <small>Include vertical YouTube Shorts clips.</small>
+      </span>
+    </label>
+    <label class="check-card">
+      <input type="checkbox" name="include_live_archives" {% if policy.include_live_archives %}checked{% endif %}>
+      <span>
+        <strong>Include live archives</strong>
+        <small>Include finished livestreams once YouTube archives them.</small>
+      </span>
+    </label>
   </div>
 </fieldset>
 <fieldset class="setting-group">
@@ -40,7 +61,7 @@
       <span class="range-sep" aria-hidden="true">–</span>
       <label class="field-sub">Max <input type="number" name="max_duration_s" min="0" value="{{ policy.max_duration_s }}" required></label>
     </div>
-    <p class="field-hint">Set Max to 0 for no upper limit.</p>
+    <p class="field-hint">Skip videos outside this length. Set Max to 0 for no upper limit.</p>
   </div>
   <div class="field-block">
     <span class="field-title">Title pattern (regex)</span>
@@ -48,12 +69,13 @@
       <label class="field-sub">Include <input name="title_include_regex" value="{{ policy.title_include_regex }}" maxlength="256" placeholder="Optional"></label>
       <label class="field-sub">Exclude <input name="title_exclude_regex" value="{{ policy.title_exclude_regex }}" maxlength="256" placeholder="Optional"></label>
     </div>
+    <p class="field-hint">Only keep matching titles or skip unwanted keywords (regular expressions).</p>
   </div>
 </fieldset>
 {% endmacro %}
 
 {% macro attempts_table(attempts, detail=false) %}
-<div class="table-scroll"><table>
+<div class="table-scroll"><table class="responsive-table attempts-table">
   <thead><tr>
     <th scope="col">Started (UTC)</th><th scope="col">Kind</th><th scope="col">Outcome</th>
     <th scope="col">Phase</th><th scope="col">Category</th><th scope="col">Scope</th>
@@ -63,14 +85,21 @@
   <tbody>
   {% for row in attempts %}
     <tr>
-      <td><time datetime="{{ row.started_at }}">{{ row.started_at[:19]|replace('T',' ') }}</time></td>
-      <td>{{ row.kind }}{% if not detail and row.video_id %} · <a href="/admin/videos/{{ row.video_id }}">{{ row.video_id }}</a>{% endif %}</td>
-      <td>{{ row.outcome }}</td><td>{{ row.phase_reached or '—' }}</td><td>{{ row.category or '—' }}</td><td>{{ row.scope or '—' }}</td>
-      {% if detail %}<td>{{ row.confidence or '—' }}</td><td>{{ row.exit_code if row.exit_code is not none else '—' }} / {{ row.http_status or '—' }}</td><td>{{ row.ytdlp_version or '—' }}</td>{% endif %}
-      <td class="wrap">{{ row.error_excerpt or '—' }}{% if row.warnings_json and row.warnings_json != '[]' %}<details><summary>Warnings</summary><code>{{ row.warnings_json }}</code></details>{% endif %}</td>
+      <td data-label="Started (UTC)" class="mono nowrap"><time datetime="{{ row.started_at }}">{{ row.started_at[:19]|replace('T',' ') }}</time></td>
+      <td data-label="Kind">{{ row.kind|human_code }}{% if not detail and row.video_id %} · <a href="/admin/videos/{{ row.video_id }}">{{ row.video_id }}</a>{% endif %}</td>
+      <td data-label="Outcome"><span class="badge {{ 'good' if row.outcome == 'ok' else ('bad' if row.outcome == 'error' else 'warn') }}">{{ row.outcome }}</span></td>
+      <td data-label="Phase">{{ row.phase_reached|human_code if row.phase_reached else '—' }}</td>
+      <td data-label="Category">{{ row.category|human_code if row.category else '—' }}</td>
+      <td data-label="Scope">{{ row.scope or '—' }}</td>
+      {% if detail %}
+      <td data-label="Confidence">{{ row.confidence or '—' }}</td>
+      <td data-label="Exit / HTTP" class="mono">{{ row.exit_code if row.exit_code is not none else '—' }} / {{ row.http_status or '—' }}</td>
+      <td data-label="yt-dlp" class="mono">{{ row.ytdlp_version or '—' }}</td>
+      {% endif %}
+      <td data-label="Details" class="wrap">{{ row.error_excerpt or '—' }}{% if row.warnings_json and row.warnings_json != '[]' %}<details class="inline-details"><summary>Warnings</summary><code>{{ row.warnings_json }}</code></details>{% endif %}</td>
     </tr>
   {% else %}
-    <tr><td colspan="{{ 10 if detail else 7 }}">No attempts recorded.</td></tr>
+    <tr class="empty-row"><td colspan="{{ 10 if detail else 7 }}" class="muted">No attempts recorded yet.</td></tr>
   {% endfor %}
   </tbody>
 </table></div>
@@ -79,9 +108,9 @@
 {% macro pagination(page, more, query='') %}
 {% if page > 1 or more %}
 <nav class="pagination" aria-label="Pagination">
-  {% if page > 1 %}<a href="?{{ query }}page={{ page - 1 }}">Previous</a>{% endif %}
-  <span>Page {{ page }}</span>
-  {% if more %}<a href="?{{ query }}page={{ page + 1 }}">Next</a>{% endif %}
+  {% if page > 1 %}<a class="button secondary" href="?{{ query }}page={{ page - 1 }}">← Previous</a>{% else %}<span></span>{% endif %}
+  <span class="muted">Page {{ page }}</span>
+  {% if more %}<a class="button secondary" href="?{{ query }}page={{ page + 1 }}">Next →</a>{% else %}<span></span>{% endif %}
 </nav>
 {% endif %}
 {% endmacro %}

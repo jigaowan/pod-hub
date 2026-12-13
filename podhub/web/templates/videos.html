@@ -2,96 +2,224 @@
 {% from "macros.html" import action, pagination with context %}
 {% block content %}
 <nav class="tabs" aria-label="Video status">
-  {% for key, value in tabs.items() %}<a href="?status={{ key }}" {% if status == key %}aria-current="page"{% endif %}>{{ value[0] }}</a>{% endfor %}
+  {% for key, value in tabs.items() %}
+  <a href="?status={{ key }}" {% if status == key %}aria-current="page"{% endif %}>
+    <span>{{ value[0] }}</span>
+    <span class="tab-count {{ 'warn-count' if key == 'failed' and tab_counts[key] else '' }}">{{ tab_counts[key] }}</span>
+  </a>
+  {% endfor %}
 </nav>
+
 {% if dispatch_status.effective_state != 'running' %}
 <section class="panel alert-panel stack" aria-label="Dispatch status">
-  <h2>Queue · {{ dispatch_status.effective_state|capitalize }}</h2>
+  <div class="section-head">
+    <div>
+      <h2>Queue · {{ dispatch_status.effective_state|capitalize }}</h2>
+      <p class="panel-desc">Background downloads are currently paused or blocked.</p>
+    </div>
+  </div>
   {% if dispatch_status.paused %}
   <div class="alert-item">
-    <strong>{{ dispatch_status.summary }}</strong>
-    {{ action('/admin/system', 'resume', 'Resume', variant='secondary') }}
+    <div class="alert-body">
+      <strong>{{ dispatch_status.summary }}</strong>
+      <p class="alert-meta muted">New downloads will stay queued until you resume the service.</p>
+    </div>
+    <div class="alert-actions">
+      {{ action('/admin/system', 'resume', 'Resume All', variant='secondary', title_text='Resume automatic downloads across all sources') }}
+    </div>
   </div>
   {% endif %}
   {% for row in dispatch_status.blocking_breakers %}
   <div class="alert-item">
-    <div class="wrap">
-      <strong>{{ 'Local health' if row.key == 'local' else 'Global rate limit' }} · {{ row.state|replace('_',' ') }}</strong>
-      {{ row.reason_message or row.reason_category or '' }}
-      {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
-      <span class="muted">Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC</span>
-      {% elif row.state == 'open' and row.open_until %}
-      <span class="muted">Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC</span>
-      {% elif row.state == 'half_open' %}
-      <span class="muted">Waiting for a successful probe</span>
+    <div class="alert-body wrap">
+      <div class="alert-title">
+        <strong>{{ 'Local health' if row.key == 'local' else 'Global rate limit' }} · {{ row.state|replace('_',' ') }}</strong>
+      </div>
+      {% if row.reason_message or row.reason_category %}
+      <p class="alert-detail">{{ row.reason_message or row.reason_category }}</p>
+      {% endif %}
+      <p class="alert-meta muted">
+        {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
+        Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC
+        {% elif row.state == 'open' and row.open_until %}
+        Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC
+        {% elif row.state == 'half_open' %}
+        Waiting for a successful probe
+        {% endif %}
+      </p>
+    </div>
+    <div class="alert-actions">
+      {% if row.key == 'local' %}
+      {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary', title_text='Re-verify yt-dlp, FFmpeg, JS runtime, and free disk space') }}
+      {% else %}
+      {{ action('/admin/system', 'reset', 'Reset Cooldown', 'key', row.key, 'secondary', title_text='Clear the rate-limit cooldown so downloads can retry') }}
       {% endif %}
     </div>
-    {% if row.key == 'local' %}
-    {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
-    {% else %}
-    {{ action('/admin/system', 'reset', 'Reset', 'key', row.key, 'secondary') }}
-    {% endif %}
   </div>
   {% endfor %}
 </section>
 {% endif %}
+
 <section class="panel">
   <details>
-    <summary>Queue Pacing · Today: {{ pacing_stats.today_total }} total, {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }} history{% if has_pacing_override %} (custom){% endif %}</summary>
+    <summary class="pacing-summary">
+      <span class="pacing-title">Queue Pacing &amp; Rate Limits</span>
+      <span class="muted summary-meta">Today: {{ pacing_stats.today_total }} total · {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }} history{% if has_pacing_override %} · <span class="badge accent">Custom</span>{% endif %}</span>
+    </summary>
+    <p class="panel-desc">Slow down or cap downloads to stay polite and avoid YouTube 429 rate limits.</p>
     <form method="post" class="stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <div class="form-grid">
-        <label>Max concurrent downloads <input name="max_concurrent_downloads" type="number" min="1" value="{{ pacing.max_concurrent_downloads }}" required></label>
-        <label>Minimum launch delay (seconds) <input name="min_launch_gap_s" type="number" min="0" step="any" value="{{ pacing.min_launch_gap_s }}" required></label>
-        <label>Minimum launch jitter (seconds) <input name="launch_jitter_s" type="number" min="0" step="any" value="{{ pacing.launch_jitter_s }}" required></label>
-        <label>History extra delay (seconds) <input name="backfill_min_gap_s" type="number" min="0" step="any" value="{{ pacing.backfill_min_gap_s }}" required></label>
-        <label>History extra jitter (seconds) <input name="backfill_jitter_s" type="number" min="0" step="any" value="{{ pacing.backfill_jitter_s }}" required></label>
-        <label>History daily cap (0 = unlimited) <input name="backfill_daily_cap" type="number" min="0" value="{{ pacing.backfill_daily_cap }}" required></label>
-        <label>Total daily cap (0 = unlimited) <input name="daily_download_cap" type="number" min="0" value="{{ pacing.daily_download_cap }}" required></label>
+      <div class="settings-groups three-col">
+        <fieldset class="setting-group">
+          <legend>Concurrency &amp; Daily Caps</legend>
+          <div class="field-block">
+            <label>Max concurrent downloads <input name="max_concurrent_downloads" type="number" min="1" value="{{ pacing.max_concurrent_downloads }}" required></label>
+            <p class="field-hint">How many videos can download at the same time (1 is safest).</p>
+          </div>
+          <div class="pair-row">
+            <label class="field-sub">Total daily cap <input name="daily_download_cap" type="number" min="0" value="{{ pacing.daily_download_cap }}" required></label>
+            <label class="field-sub">History daily cap <input name="backfill_daily_cap" type="number" min="0" value="{{ pacing.backfill_daily_cap }}" required></label>
+          </div>
+          <p class="field-hint">Maximum downloads per UTC day (0 = unlimited).</p>
+        </fieldset>
+
+        <fieldset class="setting-group">
+          <legend>Normal Download Spacing</legend>
+          <div class="pair-row">
+            <label class="field-sub">Min delay (s) <input name="min_launch_gap_s" type="number" min="0" step="any" value="{{ pacing.min_launch_gap_s }}" required></label>
+            <label class="field-sub">Random jitter (s) <input name="launch_jitter_s" type="number" min="0" step="any" value="{{ pacing.launch_jitter_s }}" required></label>
+          </div>
+          <p class="field-hint">Wait at least Min delay plus 0–Jitter random seconds between starting downloads.</p>
+        </fieldset>
+
+        <fieldset class="setting-group">
+          <legend>History Backfill Spacing</legend>
+          <div class="pair-row">
+            <label class="field-sub">Extra delay (s) <input name="backfill_min_gap_s" type="number" min="0" step="any" value="{{ pacing.backfill_min_gap_s }}" required></label>
+            <label class="field-sub">Extra jitter (s) <input name="backfill_jitter_s" type="number" min="0" step="any" value="{{ pacing.backfill_jitter_s }}" required></label>
+          </div>
+          <p class="field-hint">Extra pause added when downloading older archive episodes.</p>
+        </fieldset>
       </div>
       <div class="actions">
         <button name="action" value="pacing">Save Pacing</button>
-        {% if has_pacing_override %}<button name="action" value="reset-pacing" class="secondary" formnovalidate>Reset Defaults</button>{% endif %}
+        {% if has_pacing_override %}<button name="action" value="reset-pacing" class="secondary" formnovalidate title="Restore pacing settings from config file">Reset Defaults</button>{% endif %}
       </div>
     </form>
   </details>
 </section>
-<section class="panel">
-  {% set show_retry = status in ['failed', 'unavailable'] %}
-  <div class="table-scroll"><table>
+
+<section class="panel stack">
+  <div class="section-head">
+    <div>
+      <h2>{{ tabs[status][0] }}</h2>
+      <p class="panel-desc">
+        {% if status == 'queue' %}Active downloads and episodes waiting in line. Use Run Now to jump to the front of the queue.
+        {% elif status == 'failed' %}Downloads that hit an error. Retry individual episodes or open one to inspect error logs.
+        {% elif status == 'unavailable' %}Videos reported as private, deleted, members-only, or login-restricted.
+        {% else %}Completed audio episodes currently published in your podcast library.{% endif %}
+      </p>
+    </div>
+  </div>
+
+  {% if status == 'ready' %}
+  <div class="table-scroll"><table class="responsive-table">
     <thead><tr>
-      <th>Video</th>
-      <th>Status</th>
-      <th>Priority</th>
-      <th>Reason</th>
-      <th>Next attempt (UTC)</th>
-      {% if show_retry %}<th>Action</th>{% endif %}
+      <th scope="col">Episode</th>
+      <th scope="col">Duration</th>
+      <th scope="col">File size</th>
+      <th scope="col">Downloaded</th>
     </tr></thead>
     <tbody>
     {% for row in rows %}
-      {% if row.state == 'running' %}{% set label = 'Downloading' %}
-      {% elif row.state == 'deferred' %}{% set label = 'Upcoming' %}
-      {% elif row.state == 'pending' and (row.attempt_count or row.next_attempt_at) %}{% set label = 'Retrying' %}
-      {% elif row.state == 'pending' %}{% set label = 'Queued' %}
-      {% else %}{% set label = row.state|capitalize %}{% endif %}
       <tr>
-        <td><a href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a></td>
-        <td>{{ label }}</td>
-        <td>{{ row.priority }}</td>
-        <td class="wrap">{% if row.last_category %}{{ row.last_category|replace('_',' ') }}{% elif row.last_error %}{{ row.last_error }}{% else %}—{% endif %}{% if row.unclassified %} · unclassified{% endif %}</td>
-        <td>{{ row.next_attempt_at[:19]|replace('T',' ') if row.next_attempt_at else '—' }}</td>
-        {% if show_retry %}<td class="actions">
-          <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="from_tab" value="{{ status }}">
-            <input type="hidden" name="from_page" value="{{ page }}">
-            <button name="action" value="retry" class="secondary">Retry</button>
-          </form>
-        </td>{% endif %}
+        <td data-label="Episode" class="cell-primary">
+          <a class="row-title" href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a>
+          {% if row.source_title %}<div class="row-sub muted">{% if row.source_id %}<a href="/admin/sources/{{ row.source_id }}">{{ row.source_title }}</a>{% else %}{{ row.source_title }}{% endif %}</div>{% endif %}
+        </td>
+        <td data-label="Duration" class="mono nowrap">{{ (row.media_duration_s or row.duration_s)|fmt_duration }}</td>
+        <td data-label="File size" class="mono nowrap">{{ row.media_bytes|fmt_bytes }}</td>
+        <td data-label="Downloaded" class="nowrap">
+          {% if row.ready_at %}<span title="{{ row.ready_at[:19]|replace('T',' ') }} UTC">{{ row.ready_at|fmt_age }}</span>{% else %}—{% endif %}
+        </td>
       </tr>
-    {% else %}<tr><td colspan="{{ 6 if show_retry else 5 }}">No videos in this view.</td></tr>{% endfor %}
+    {% else %}
+      <tr class="empty-row"><td colspan="4" class="muted">No completed episodes yet.</td></tr>
+    {% endfor %}
     </tbody>
   </table></div>
+  {% else %}
+  <div class="table-scroll"><table class="responsive-table">
+    <thead><tr>
+      <th scope="col">Video</th>
+      <th scope="col">Status</th>
+      <th scope="col">Priority</th>
+      <th scope="col">Reason</th>
+      <th scope="col">Next attempt</th>
+      <th scope="col">Actions</th>
+    </tr></thead>
+    <tbody>
+    {% for row in rows %}
+      {% if row.state == 'running' %}{% set label = 'Downloading' %}{% set badge_cls = 'good status-pill' %}
+      {% elif row.state == 'deferred' %}{% set label = 'Upcoming' %}{% set badge_cls = 'warn' %}
+      {% elif row.state == 'pending' and (row.attempt_count or row.next_attempt_at) %}{% set label = 'Retrying' %}{% set badge_cls = 'warn' %}
+      {% elif row.state == 'pending' %}{% set label = 'Queued' %}{% set badge_cls = 'neutral' %}
+      {% elif row.state == 'failed' %}{% set label = 'Failed' %}{% set badge_cls = 'bad' %}
+      {% else %}{% set label = row.state|capitalize %}{% set badge_cls = 'warn' %}{% endif %}
+      <tr>
+        <td data-label="Video" class="cell-primary">
+          <a class="row-title" href="/admin/videos/{{ row.video_id }}">{{ row.title }}</a>
+          {% if row.source_title %}<div class="row-sub muted">{% if row.source_id %}<a href="/admin/sources/{{ row.source_id }}">{{ row.source_title }}</a>{% else %}{{ row.source_title }}{% endif %}</div>{% endif %}
+        </td>
+        <td data-label="Status"><span class="badge {{ badge_cls }}">{{ label }}</span></td>
+        <td data-label="Priority" class="nowrap">{{ row.priority|priority_label }}</td>
+        <td data-label="Reason" class="wrap">{% if row.last_category %}{{ row.last_category|human_code }}{% elif row.last_error %}{{ row.last_error }}{% else %}<span class="muted">—</span>{% endif %}{% if row.unclassified %} · unclassified{% endif %}</td>
+        <td data-label="Next attempt" class="mono nowrap">{{ row.next_attempt_at|fmt_time if row.next_attempt_at else '—' }}</td>
+        <td data-label="Actions" class="actions">
+          {% if status == 'queue' %}
+            {% if row.state in ['pending', 'deferred'] %}
+            <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="from_tab" value="{{ status }}">
+              <input type="hidden" name="from_page" value="{{ page }}">
+              <button name="action" value="run_now" class="secondary" title="Move to high priority and clear any retry delay">Run Now</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="from_tab" value="{{ status }}">
+              <input type="hidden" name="from_page" value="{{ page }}">
+              <button name="action" value="stop" class="danger" title="Cancel download and skip this video">Stop</button>
+            </form>
+          {% elif status == 'failed' %}
+            <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="from_tab" value="{{ status }}">
+              <input type="hidden" name="from_page" value="{{ page }}">
+              <button name="action" value="retry" class="secondary" title="Re-queue this video immediately">Retry</button>
+            </form>
+            <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="from_tab" value="{{ status }}">
+              <input type="hidden" name="from_page" value="{{ page }}">
+              <button name="action" value="stop" class="danger" title="Remove from Failed and skip this video">Stop</button>
+            </form>
+          {% else %}
+            <form method="post" action="/admin/videos/{{ row.video_id }}" class="inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="from_tab" value="{{ status }}">
+              <input type="hidden" name="from_page" value="{{ page }}">
+              <button name="action" value="retry" class="secondary" title="Re-check availability and re-queue for download">Retry</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr class="empty-row"><td colspan="6" class="muted">No videos in this view.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
   {{ pagination(page, more, 'status=' ~ status ~ '&') }}
 </section>
 {% endblock %}
