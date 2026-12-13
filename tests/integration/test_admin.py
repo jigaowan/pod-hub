@@ -418,6 +418,9 @@ def test_notification_settings(services, monkeypatch):
 
         page = client.get(path).text
         assert "<h1>Settings</h1>" in page and 'id="header-row-template"' in page
+        assert 'class="secret-input"' in page and 'type="password"' not in page
+        assert "/static/admin.js?v=" in page and "/static/admin.css?v=" in page
+        assert client.get("/static/admin.js").headers.get("cache-control") == "no-cache"
         assert "Webhook URL is not configured." in action("notify_test").text
         url = "https://example.org/notify"
         template = '{"body":"{{title}} / {{event}}"}'

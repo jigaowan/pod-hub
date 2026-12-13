@@ -15,8 +15,8 @@
 {% endmacro %}
 {% macro header_row(key='') %}
 <div class="control-row webhook-header">
-  <label>Key <input name="header_key" value="{{ key }}" spellcheck="false" autocomplete="off"></label>
-  <label>Value <input type="password" name="header_value" autocomplete="off"
+  <label>Key <input name="header_key" value="{{ key }}" spellcheck="false" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore></label>
+  <label>Value <input type="text" class="secret-input" name="header_value" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" data-1p-ignore data-lpignore="true" data-bwignore
     placeholder="{{ 'Saved — leave blank to keep' if key else 'Header value' }}"></label>
   <button type="button" class="secondary js-only" data-remove-header>Remove</button>
 </div>

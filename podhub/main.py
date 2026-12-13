@@ -52,6 +52,8 @@ def create_app(
         if request.url.path.startswith(("/feeds/", "/media/", "/covers/", "/artifacts/")):
             response.headers["X-Robots-Tag"] = "noindex"
             response.headers["X-Content-Type-Options"] = "nosniff"
+        elif request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.get("/")
