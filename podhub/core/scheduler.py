@@ -12,7 +12,7 @@ from typing import Any
 from podhub.core.attempts import interrupt_attempt
 from podhub.core.discovery import NETWORK_GATES, due_source
 from podhub.core.retention import reconcile, sweep
-from podhub.core.services import Services
+from podhub.core.services import Services, doctor_interval
 from podhub.db.connection import get_meta, set_meta
 from podhub.db.repositories import claim_video, expire_deadlines, prune_attempts, recover, start_attempt, utc_day
 from podhub.domain.enums import Category, Confidence, Scope
@@ -96,6 +96,10 @@ class Scheduler:
 
     async def run(self) -> None:
         try:
+            await self.doctor()
+        except Exception:
+            log.exception("Startup doctor check failed")
+        try:
             while True:
                 try:
                     await self.tick()
@@ -119,7 +123,6 @@ class Scheduler:
                     conn.execute("UPDATE videos SET state='pending',running_since=NULL WHERE video_id=? AND state='running'", (row["video_id"],))
                     for att in conn.execute("SELECT id FROM attempts WHERE kind='download' AND video_id=? AND outcome='running'", (row["video_id"],)).fetchall():
                         interrupt_attempt(conn, services.breakers, att["id"], "Recovered orphaned download claim")
-            expire_deadlines(conn, stamp(now))
             services.breakers.refresh(conn)
             paused = get_meta(conn, "global_paused") == "1"
             local_blocked = not services.breakers.allowed(conn, ("local",))
@@ -128,7 +131,7 @@ class Scheduler:
                 get_meta(conn, "last_reconcile_at") <= stamp(now, seconds=-86400),
                 get_meta(conn, "last_backup_at") <= stamp(now, seconds=-86400),
             )
-            doctor_due = get_meta(conn, "last_doctor_tick") <= stamp(now, seconds=-3600)
+            doctor_due = get_meta(conn, "last_doctor_tick") <= stamp(now, seconds=-doctor_interval(local_blocked))
         if doctor_due and not self.tasks.get("doctor"):
             self.spawn("doctor", self.doctor())
         if any(maintenance) and not self.tasks.get("maintenance"):
@@ -154,6 +157,7 @@ class Scheduler:
         with services.db.transaction() as conn:
             if get_meta(conn, "global_paused") == "1" or not services.breakers.allowed(conn, NETWORK_GATES):
                 return
+            expire_deadlines(conn, stamp(now))
             pacing_rev = get_meta(conn, "pacing_rev")
             if pacing_rev != self.pacing_rev:
                 self.pacing_rev = pacing_rev
@@ -256,6 +260,4 @@ class Scheduler:
             set_meta(conn, "last_backup_at", stamp())
 
     async def doctor(self) -> None:
-        with self.services.db.transaction() as conn:
-            set_meta(conn, "last_doctor_tick", stamp())
         await self.services.doctor()

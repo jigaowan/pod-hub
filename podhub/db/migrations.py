@@ -168,4 +168,19 @@ CREATE INDEX idx_postprocess_due ON postprocess_tasks(state, next_attempt_at);
 ALTER TABLE source_entries ADD COLUMN is_history INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE attempts ADD COLUMN is_backfill INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+DELETE FROM circuit_breakers WHERE key='toolchain';
+UPDATE circuit_breakers SET state='half_open',open_until=NULL,
+    context_json=json_remove(context_json,'$.probe_attempt')
+WHERE key='global' AND state='manual_hold';
+
+UPDATE meta SET value=CASE key WHEN 'global_paused' THEN '0' ELSE '' END
+WHERE key IN ('global_paused','global_pause_reason')
+  AND (SELECT value FROM meta WHERE key='global_paused')='1'
+  AND EXISTS (
+      SELECT 1 FROM circuit_breakers b JOIN meta m ON m.key='global_pause_reason'
+      WHERE b.key='local' AND b.state!='closed' AND m.value=b.reason_message
+        AND m.value!='Paused by administrator'
+  );
+    """,
 )

@@ -102,7 +102,7 @@ class Runner:
                 start_new_session=True, limit=2**21,
             )
         except OSError as exc:
-            result.error = {"exc_class": type(exc).__name__, "msg": str(exc)}
+            result.error = {"exc_class": "ToolchainError", "msg": f"Cannot start ytdlp_python: {exc}"}
             return result
 
         assert process.stdin and process.stdout

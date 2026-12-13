@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -19,7 +19,7 @@ from conftest import COOKIES, OTHER, VIDEO
     (RunResult(error={"http_status": 503, "msg": "busy"}), False, ("transient_network", "video", "high")),
     (RunResult(error={"http_status": 403}, phase="download"), False, ("download_403", "video", "high")),
     (RunResult(error={"http_status": 429}), False, ("rate_limit_or_bot", "global", "high")),
-    (RunResult(error={"msg": "nsig extraction failed"}), False, ("toolchain_broken", "toolchain", "high")),
+    (RunResult(error={"msg": "nsig extraction failed"}), False, ("unclassified", "video", "low")),
     (RunResult(warnings=["The supplied cookies are no longer valid"]), True, ("cookie_invalid", "cookie", "high")),
     (RunResult(error={"msg": "members-only content"}), False, ("auth_required", "video", "high")),
     (RunResult(gate={"action": "defer", "reason": "is_upcoming"}), False, ("not_ready", "video", "high")),
@@ -42,15 +42,15 @@ def test_classification_matrix(run, cookie, expected):
     ("This video is unavailable", None, False, "soft_unavailable", "video"),
     ("Sign in to confirm you’re not a bot", None, True, "rate_limit_or_bot", "global"),
     ("YouTube is requiring a captcha challenge before playback", None, False, "rate_limit_or_bot", "global"),
-    ("This content isn’t available, try again later", None, False, "rate_limit_or_bot", "global"),
-    ("This content isn‘t available", None, False, "rate_limit_or_bot", "global"),
+    ("This content isn’t available, try again later", None, False, "unclassified", "video"),
+    ("This content isn‘t available", None, False, "unclassified", "video"),
     ("This live stream recording is not available", None, False, "permanent_unavailable", "video"),
     ("This video is no longer available", None, False, "permanent_unavailable", "video"),
     ("Join this channel to get access to members-only content", None, False, "auth_required", "video"),
     ("This video is available to this channel’s members", None, False, "auth_required", "video"),
     ("This video is available to this channel’s members", None, True, "auth_required", "video"),
     ("Join this channel to get access to members-only content", None, True, "auth_required", "video"),
-    ("Sign in to confirm your age", None, True, "cookie_invalid", "cookie"),
+    ("Sign in to confirm your age", None, True, "auth_required", "video"),
     ("This video is not available from your location due to geo restriction", "GeoRestrictedError", False, "soft_unavailable", "video"),
     ("The uploader has not made this video available in your country", None, False, "soft_unavailable", "video"),
     ("Unavailable here", "GeoRestrictedError", False, "soft_unavailable", "video"),
@@ -129,19 +129,21 @@ async def test_soft_unavailable_rechecks_through_hard_deadline(services, source_
                 assert claim_video(conn, stamp(now, seconds=-1)) is None
 
 
-def test_global_breaker_cooldown_and_hold(services):
+def test_global_breaker_cooldown_is_capped(services):
     b = services.breakers
     bot = classify(RunResult(error={"msg": "Sign in to confirm you're not a bot"}))
     with services.db.transaction() as conn:
-        for expected in ("open", "open", "manual_hold"):
+        for delay in (1800, 7200, 21600, 21600):
             b.trip(conn, "global", bot)
             assert not b.allowed(conn, ("global",))
-            assert conn.execute("SELECT state FROM circuit_breakers").fetchone()[0] == expected
-            if expected == "manual_hold":
-                break
+            row = conn.execute("SELECT * FROM circuit_breakers").fetchone()
+            assert row["state"] == "open"
+            assert row["open_until"] == stamp(datetime.fromisoformat(row["opened_at"]), seconds=delay)
             assert b.trip(conn, "global", bot) is None
             conn.execute("UPDATE circuit_breakers SET open_until=?", (stamp(seconds=-1),))
             b.refresh(conn)
+            row = conn.execute("SELECT state,open_until FROM circuit_breakers WHERE key='global'").fetchone()
+            assert row["state"] == "half_open" and row["open_until"] is None
             assert b.allowed(conn, ("global",))
             attempt = start_attempt(conn, "download")
             b.reserve(conn, ("global",), attempt)
@@ -149,20 +151,35 @@ def test_global_breaker_cooldown_and_hold(services):
         assert b.reset(conn, "global").state == "closed"
 
 
-def test_toolchain_version_auto_half_open(services):
-    b = services.breakers
-    invalid = classify(RunResult(error={"msg": "Unable to extract"}))
-    with services.db.transaction() as conn:
-        b.trip(conn, "toolchain", invalid, "2025.10.08")
-        row = conn.execute("SELECT * FROM circuit_breakers").fetchone()
-        assert json.loads(row["context_json"])["ytdlp_version"] == "2025.10.08"
-        b.refresh(conn, "2025.9.30")
-        assert not b.allowed(conn, ("toolchain",))
-        b.refresh(conn, "2025.11.01")
-        assert b.allowed(conn, ("toolchain",))
-        attempt = start_attempt(conn, "download")
-        b.reserve(conn, ("toolchain",), attempt)
-        assert b.complete_probe(conn, attempt, None)[0].state == "closed"
+@pytest.mark.parametrize("exc", [
+    "WatchdogTimeout", "TimeoutError", "ConnectError", "ConnectionResetError", "SSLError",
+])
+def test_extraction_warnings_cannot_override_timeout(exc):
+    run = RunResult(error={"exc_class": exc}, warnings=[
+        "n challenge solving failed", "no supported javascript runtime", "ffmpeg not found", "unable to extract",
+    ])
+    result = classify(run)
+    assert (result.category, result.scope, result.reason) == ("transient_network", "video", "Unclassified failure")
+
+
+@pytest.mark.parametrize("run", [
+    RunResult(error={"exc_class": "ImportError"}), RunResult(error={"exc_class": "ModuleNotFoundError"}),
+    RunResult(error={"exc_class": "ToolchainError"}), RunResult(hello={"ytdlp_version": "2020.01.01"}),
+    RunResult(error={"msg": "ffmpeg not found"}), RunResult(error={"msg": "ffprobe not found"}),
+    RunResult(error={"msg": "no supported javascript runtime"}),
+])
+def test_deterministic_tool_failure_is_local(run):
+    assert (classify(run).category, classify(run).scope) == ("toolchain_broken", "local")
+
+
+@pytest.mark.parametrize("msg", ["members-only", "confirm your age", "sign in", "login required", "authentication required"])
+def test_auth_requires_explicit_cookie_evidence(msg):
+    run = RunResult(error={"msg": msg})
+    result = classify(run, used_cookie=True)
+    assert result.category == "auth_required" and not result.retryable
+    run.warnings.append("Cookies have expired")
+    assert classify(run, used_cookie=True).category == "cookie_invalid"
+    assert classify(run).category == "auth_required"
 
 
 async def test_cookie_breaker_scope(services, source_factory):
@@ -180,19 +197,18 @@ async def test_cookie_breaker_scope(services, source_factory):
 
 
 @pytest.mark.parametrize("message, status, phase, category", [
-    ("HTTP error", 403, "download", "rate_limit_or_bot"),
-    ("Requested format is not available", None, "download", "toolchain_broken"),
+    ("HTTP error", 403, "download", "download_403"),
+    ("Requested format is not available", None, "download", "unclassified"),
 ])
-async def test_distinct_source_correlation(services, source_factory, message, status, phase, category):
+async def test_distinct_sources_never_escalate(services, source_factory, message, status, phase, category):
     sources = [await source_factory(f"Source {index}") for index in range(4)]
     run = RunResult(error={"msg": message, "http_status": status}, phase=phase, hello={"ytdlp_version": "2026.11.01"})
     with services.db.transaction() as conn:
-        for index, sid in enumerate([sources[0], sources[0], sources[1], sources[2]]):
+        for sid in sources:
             attempt = start_attempt(conn, "download", sid)
             result, _ = finish_attempt(conn, services.breakers, attempt, run, "error", classify(run))
-            assert (result.category == category) == (index == 3)
-        conn.execute("UPDATE attempts SET ended_at=? WHERE source_id=?", (stamp(seconds=-601), sources[0]))
-        assert services.breakers.correlate(conn, classify(run)).category != category
+            assert result.category == category and result.scope == "video"
+        assert not conn.execute("SELECT 1 FROM circuit_breakers").fetchall()
 
 
 async def test_long_live_uses_progressive_backoff_not_60s_loop(services, source_factory):
@@ -241,15 +257,5 @@ async def test_stale_cookie_attempt_does_not_trip_updated_profile(services):
         assert conn.execute("SELECT status FROM cookie_profiles WHERE id=?", (cid,)).fetchone()[0] == "active"
 
 
-def test_atom_probe_without_ytdlp_does_not_close_toolchain_breaker(services):
-    b = services.breakers
-    invalid = classify(RunResult(error={"msg": "Unable to extract"}))
-    with services.db.transaction() as conn:
-        b.trip(conn, "toolchain", invalid, "2025.10.08")
-        b.refresh(conn, "2025.11.01")
-        attempt = start_attempt(conn, "discovery")
-        b.reserve(conn, ("toolchain",), attempt)
-        # Pure Atom 304/200 has no yt-dlp version, so toolchain breaker must stay half_open.
-        _, events = finish_attempt(conn, b, attempt, RunResult(), "ok")
-        assert not events
-        assert conn.execute("SELECT state FROM circuit_breakers WHERE key='toolchain'").fetchone()[0] == "half_open"
+def test_missing_cookie_file_is_task_scoped():
+    assert classify(RunResult(error={"exc_class": "FileNotFoundError", "msg": "cookies.txt"})).scope == "video"

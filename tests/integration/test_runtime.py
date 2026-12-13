@@ -12,17 +12,18 @@ from fastapi.testclient import TestClient
 from podhub.core.discovery import list_entries
 from podhub.core.retention import reconcile, sweep
 from podhub.core.scheduler import Scheduler
-from podhub.db.connection import set_meta
+from podhub.db.connection import get_meta, set_meta
 from podhub.db.repositories import claim_video, start_attempt, upsert_video
 from podhub.domain.models import stamp, utc_now
+from podhub.errors.taxonomy import classify
 from podhub.main import create_app
 from podhub.outputs.rss import ITUNES, PODCAST
 from podhub.postprocess.base import ArtifactResult
 from podhub.storage.media import STAGING_PREFIX, save_cover
 from podhub.storage.paths import validate_folder_name
-from podhub.ytdlp.runner import RunResult
+from podhub.ytdlp.runner import RunResult, Runner
 
-from conftest import OTHER, THIRD, VIDEO
+from conftest import COOKIES, OTHER, THIRD, VIDEO
 
 
 async def download_one(services, media):
@@ -512,8 +513,6 @@ async def test_link_ready_isolates_source_failure_and_publishes_other_sources(se
 
 
 async def test_cookie_source_discovery_reactivates_auth_required_video(services, source_factory):
-    from conftest import COOKIES
-
     anon, authed = await source_factory("Anon"), await source_factory("Authed")
     cid = services.save_cookie("Login", COOKIES)
     services.update_source(authed, services.config.defaults, cid, 60)
@@ -558,3 +557,170 @@ async def test_postprocess_rejects_unprefixed_artifact_name(services, source_fac
     with services.db.connect() as conn:
         assert conn.execute("SELECT state FROM postprocess_tasks").fetchone()[0] == "failed"
         assert conn.execute("SELECT count(*) FROM video_artifacts").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_valid_audio_survives_cookie_warning(services, source_factory, sample_media, stale):
+    sid = await source_factory()
+    cid = services.save_cookie("Login", COOKIES)
+    services.update_source(sid, services.config.defaults, cid, 60)
+    services.add_video(sid, VIDEO)
+    original = services.runner.run
+    events = []
+
+    async def notify(batch):
+        events.extend(batch)
+
+    async def warn(mode, **kwargs):
+        result = await original(mode, **kwargs)
+        result.warnings.append("The supplied cookies are no longer valid")
+        if stale:
+            services.save_cookie("Login", COOKIES, cookie_id=cid)
+        return result
+
+    services.notifier.send = notify
+    services.runner.run = warn
+    await download_one(services, sample_media)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT state FROM videos").fetchone()[0] == "ready"
+        assert tuple(conn.execute("SELECT outcome,category FROM attempts WHERE kind='download'").fetchone()) == ("ok", None)
+        path = conn.execute("SELECT entry_media_path FROM source_entries").fetchone()[0]
+        assert (services.config.paths.output_dir / path).read_bytes() == sample_media.read_bytes()
+    assert services.cookies()[0]["last_ok_at"] is None
+    assert services.cookies()[0]["status"] == ("suspect" if stale else "expired")
+    assert [e.key for e in events] == ([] if stale else [f"cookie:{cid}"])
+    assert services.dispatch_status()["effective_state"] == "running"
+
+
+async def test_timeout_with_challenge_warning_retries_only_video(services, source_factory, sample_media):
+    services.add_video(await source_factory(), VIDEO)
+
+    async def fail():
+        return RunResult(error={"exc_class": "TimeoutError", "msg": "read timed out"},
+                         warnings=["n challenge solving failed: Some formats may be missing"])
+
+    services.runner.before_fetch = fail
+    await download_one(services, sample_media)
+    with services.db.connect() as conn:
+        video = conn.execute("SELECT * FROM videos").fetchone()
+        assert video["last_category"] == "transient_network" and video["next_attempt_at"]
+        assert video["state"] == "pending" and video["attempt_count"] == 1
+        assert not conn.execute("SELECT * FROM circuit_breakers").fetchall()
+    assert services.dispatch_status()["extraction_warnings"]["count"] == 1
+
+
+async def test_missing_executables(services, source_factory, sample_media):
+    services.config.toolchain.ytdlp_python = "/missing/python"
+    result = await Runner(services.config).run("doctor")
+    assert result.error["exc_class"] == "ToolchainError" and "ytdlp_python" in result.error["msg"]
+    services.config.toolchain.ffprobe_path = "/missing/ffprobe"
+    services.add_video(await source_factory(), VIDEO)
+    await download_one(services, sample_media)
+    status = services.dispatch_status()
+    assert not status["paused"] and status["effective_state"] == "blocked"
+    assert status["blocking_breakers"][0]["key"] == "local"
+    assert "ffprobe" in status["blocking_breakers"][0]["reason_message"]
+
+
+@pytest.mark.parametrize("exc", ["ProtocolError", "WatchdogTimeout"])
+async def test_doctor_auto_recovery_preserves_pause(services, exc):
+    original = services.runner.run
+    events = []
+
+    async def notify(batch):
+        events.extend(batch)
+
+    async def fail(mode):
+        assert mode == "doctor"
+        return RunResult(error={"exc_class": exc, "msg": "local check failed"})
+
+    services.notifier.send = notify
+    services.pause(True)
+    services.runner.run = fail
+    for _ in range(2):
+        assert (await services.doctor())["error"] == "local check failed"
+    status = services.dispatch_status()
+    assert status["blocking_breakers"][0]["key"] == "local"
+    assert status["next_doctor_check_at"] < stamp(seconds=301)
+    services.runner.run = original
+    for _ in range(2):
+        assert (await services.doctor())["ok"]
+    assert [(e.key, e.state) for e in events] == [("local", "open"), ("local", "closed")]
+    status = services.dispatch_status()
+    assert status["effective_state"] == "paused" and status["pause_reason"] == "Paused by administrator"
+    assert status["next_doctor_check_at"] > stamp(seconds=3590)
+
+
+@pytest.mark.parametrize("gate", ["paused", "local", "global"])
+async def test_scheduler_preserves_deadlines_and_checks_blocked_local(services, source_factory, gate):
+    services.add_video(await source_factory(), VIDEO)
+    scheduler = Scheduler(services)
+    services.pause(gate == "paused")
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE videos SET give_up_at=?,attempt_count=1", (stamp(seconds=-60),))
+        for key in ("last_retention_at", "last_reconcile_at", "last_backup_at"):
+            set_meta(conn, key, stamp())
+        set_meta(conn, "last_doctor_tick", stamp(seconds=-301))
+        if gate != "paused":
+            error = {"http_status": 429} if gate == "global" else {"exc_class": "ToolchainError"}
+            services.breakers.trip(conn, gate, classify(RunResult(error=error)))
+    await scheduler.tick()
+    if gate == "local":
+        await asyncio.gather(*scheduler.tasks["doctor"])
+        assert services.dispatch_status()["effective_state"] == "running"
+    else:
+        assert not scheduler.tasks.get("doctor")
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT state FROM videos").fetchone()[0] == "pending"
+    services.pause(False)
+    if gate == "global":
+        await services.reset_breaker("global")
+    await scheduler.tick()
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT state FROM videos").fetchone()[0] == "failed"
+
+
+async def test_startup_doctor_precedes_tick_even_on_exception(services):
+    scheduler = Scheduler(services)
+    calls = []
+
+    async def doctor():
+        calls.append("doctor")
+        raise RuntimeError("check failed")
+
+    async def tick():
+        calls.append("tick")
+        raise asyncio.CancelledError
+
+    scheduler.doctor = doctor
+    scheduler.tick = tick
+    with pytest.raises(asyncio.CancelledError):
+        await scheduler.run()
+    assert calls == ["doctor", "tick"]
+
+
+@pytest.mark.parametrize("reason, local, paused", [
+    ("disk full", "disk full", "0"), ("other", "disk full", "1"),
+    ("Paused by administrator", "Paused by administrator", "1"),
+])
+async def test_migration_3(services, reason, local, paused):
+    with services.db.transaction() as conn:
+        conn.execute("PRAGMA user_version=2")
+        set_meta(conn, "global_paused", "1")
+        set_meta(conn, "global_pause_reason", reason)
+        for key, state in [("toolchain", "open"), ("global", "manual_hold"), ("local", "open")]:
+            conn.execute("""INSERT INTO circuit_breakers(key,state,reason_message,updated_at)
+                            VALUES (?,?,?,?)""", (key, state, local, stamp()))
+        assert not services.breakers.allowed(conn, ("global",))
+    services.db.migrate()
+    with services.db.connect() as conn:
+        assert get_meta(conn, "global_paused") == paused
+        assert get_meta(conn, "global_pause_reason") == (reason if paused == "1" else "")
+        assert dict(conn.execute("SELECT key,state FROM circuit_breakers")) == {"global": "half_open", "local": "open"}
+        assert services.breakers.allowed(conn, ("global",))
+    with services.db.transaction() as conn:
+        conn.execute("INSERT INTO circuit_breakers(key,updated_at) VALUES ('toolchain',?)", (stamp(),))
+    assert [r["key"] for r in services.list_breakers()] == ["global", "local"]
+    await services.reset_breaker("toolchain")
+    with services.db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM circuit_breakers WHERE key='toolchain'").fetchone()

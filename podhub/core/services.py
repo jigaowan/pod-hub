@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator
@@ -23,11 +24,11 @@ from podhub.core.notifications import Notifier
 from podhub.core.retention import purge_unlinked
 from podhub.db.connection import Database, get_meta, set_meta
 from podhub.db.repositories import activate_video, policy_for, start_attempt, upsert_video, utc_day
-from podhub.domain.enums import Category, SourceKind
+from podhub.domain.enums import Category, Confidence, Scope, SourceKind
 from podhub.domain.models import SourceIdentity, stamp
 from podhub.domain.policy import SourcePolicy
 from podhub.errors.breaker import Breakers
-from podhub.errors.taxonomy import classify
+from podhub.errors.taxonomy import Classification, classify, has_cookie_invalidation
 from podhub.postprocess.registry import PostProcessorRegistry
 from podhub.postprocess.worker import PostprocessWorker
 from podhub.storage.cookies import copy_cookie, expiry, has_youtube_auth_cookie, save_cookie
@@ -61,6 +62,17 @@ def _podcast_title(value: str) -> str:
     if not title:
         raise ValueError("podcast title cannot be empty")
     return title
+
+
+def doctor_interval(local_blocked: bool) -> int:
+    return 300 if local_blocked else 3600
+
+
+EXTRACTION_WARNINGS = (
+    "n challenge solving failed", "signature solving failed", "nsig extraction failed",
+    "signature extraction failed", "some formats may be missing", "po token",
+    "no supported javascript runtime", "unable to extract",
+)
 
 
 class Services:
@@ -406,9 +418,58 @@ class Services:
 
     async def reset_breaker(self, key: str) -> None:
         with self.db.transaction() as conn:
+            if key == "toolchain":
+                conn.execute("DELETE FROM circuit_breakers WHERE key='toolchain'")
+                return
             event = self.breakers.reset(conn, key)
         if event:
             await self.notifier.send([event])
+
+    def dispatch_status(self) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            paused = get_meta(conn, "global_paused") == "1"
+            reason = get_meta(conn, "global_pause_reason")
+            rows = conn.execute(
+                """SELECT key,state,reason_category,reason_message,open_until,context_json FROM circuit_breakers
+                   WHERE key IN (?,?) AND state!='closed' ORDER BY key""", NETWORK_GATES,
+            ).fetchall()
+            blocked = {row["key"] for row in rows if self.breakers.blocks_dispatch(row)}
+            gates = [{key: row[key] for key in row.keys() if key != "context_json"} for row in rows]
+            last = get_meta(conn, "last_doctor_tick")
+            interval = doctor_interval("local" in blocked)
+            warnings = []
+            for row in conn.execute(
+                """SELECT ended_at,warnings_json FROM attempts WHERE kind!='doctor' AND ended_at>=?
+                   ORDER BY ended_at DESC,id DESC LIMIT 50""", (stamp(seconds=-7 * 86400),),
+            ):
+                for line in json.loads(row["warnings_json"] or "[]"):
+                    normalized = line.lower()
+                    if any(marker in normalized for marker in EXTRACTION_WARNINGS):
+                        warnings.append((row["ended_at"], line))
+                        break
+        blockers = []
+        for gate in gates:
+            if gate["key"] not in blocked:
+                continue
+            if gate["key"] == "local":
+                blockers.append("local health")
+            elif gate["state"] == "half_open":
+                blockers.append("global probe")
+            elif gate["state"] == "manual_hold":
+                blockers.append("global manual hold")
+            else:
+                blockers.append("global cooldown")
+        return {
+            "summary": (reason or "Paused by administrator") if paused else (
+                "Blocked by " + " and ".join(blockers) if blocked else ""
+            ),
+            "effective_state": "paused" if paused else "blocked" if blocked else "running",
+            "paused": paused, "pause_reason": reason, "blocking_breakers": gates,
+            "next_doctor_check_at": stamp(datetime.fromisoformat(last), seconds=interval) if last else None,
+            "extraction_warnings": {
+                "count": len(warnings), "latest_at": warnings[0][0], "sample": warnings[0][1],
+            } if warnings else None,
+        }
 
     def list_breakers(self) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
@@ -416,7 +477,7 @@ class Services:
             ids = [r[0] for r in conn.execute("SELECT id FROM cookie_profiles")]
         return [
             rows.get(key, {"key": key, "state": "closed"})
-            for key in ("global", "toolchain", "local", *(f"cookie:{i}" for i in ids))
+            for key in (*NETWORK_GATES, *(f"cookie:{i}" for i in ids))
         ]
 
     def retry(self, *, video_id: str | None = None, category: str | None = None) -> int:
@@ -563,15 +624,15 @@ class Services:
             raise
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
-        classification = classify(run, used_cookie=True, minimum=self.config.toolchain.min_ytdlp_version)
-        valid = not run.error and classification.category != Category.COOKIE_INVALID
+        valid = not run.error and not has_cookie_invalidation(run)
+        classification = None if valid else classify(run, used_cookie=True, minimum=self.config.toolchain.min_ytdlp_version)
         with self.db.transaction() as conn:
             current = cookie_for(conn, cookie_id)
             if not current or current["updated_at"] != cookie["updated_at"]:
                 interrupt_attempt(conn, self.breakers, attempt, "Cookie profile changed")
                 return False
             _, events = finish_attempt(conn, self.breakers, attempt, run, "ok" if valid else "error",
-                                       None if valid else classification, cookie_id,
+                                       classification, cookie_id,
                                        cookie_updated_at=cookie["updated_at"])
             if valid:
                 conn.execute("UPDATE cookie_profiles SET status='active',last_ok_at=?,updated_at=? WHERE id=?", (stamp(), stamp(), cookie_id))
@@ -641,12 +702,15 @@ class Services:
     async def doctor(self) -> dict[str, Any]:
         with self.db.transaction() as conn:
             attempt = start_attempt(conn, "doctor")
+            set_meta(conn, "last_doctor_tick", stamp())
         try:
             run = await self.runner.run("doctor")
         except asyncio.CancelledError:
             with self.db.transaction() as conn:
                 interrupt_attempt(conn, self.breakers, attempt, "Doctor interrupted")
             raise
+        except Exception as exc:
+            run = RunResult(error={"msg": redact(str(exc)), "exc_class": type(exc).__name__})
         toolchain = self.config.toolchain
         minimum = toolchain.min_ytdlp_version
         if not run.error:
@@ -661,13 +725,23 @@ class Services:
                 missing.append("JavaScript runtime")
             if missing:
                 run.error = {"exc_class": "ToolchainError", "msg": "Missing or outdated: " + ", ".join(missing)}
-        free = self.disk_space()
-        if min(free.values()) < self.config.disk.min_free_gb * 1024**3 and not run.error:
+        try:
+            free = self.disk_space()
+        except OSError as exc:
+            free = {}
+            if not run.error:
+                run.error = {"exc_class": "LocalResource", "msg": str(exc)}
+        if not run.error and min(free.values()) < self.config.disk.min_free_gb * 1024**3:
             run.error = {"exc_class": "LocalResource", "msg": "Disk space below configured minimum"}
-        failure = classify(run, minimum=minimum) if run.error else None
+        failure = None
+        if run.error:
+            category = Category.LOCAL_RESOURCE if run.error.get("exc_class") == "LocalResource" else Category.TOOLCHAIN_BROKEN
+            reason = run.error.get("msg") or run.error.get("exc_class") or "Doctor check failed"
+            failure = Classification(category, Scope.LOCAL, Confidence.HIGH, True, reason)
         with self.db.transaction() as conn:
-            self.breakers.refresh(conn, run.version if not run.error else None)
             _, events = finish_attempt(conn, self.breakers, attempt, run, "error" if failure else "ok", failure)
+            if not failure and (event := self.breakers.reset(conn, "local", manual=False)):
+                events.append(event)
             report = {
                 **{key: value for key, value in run.hello.items() if key != "type"},
                 "ok": failure is None, "error": failure.reason if failure else None, "disk_free": free,

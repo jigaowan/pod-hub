@@ -165,13 +165,9 @@ class Downloader:
                         entry_policies={str(row["id"]): policy_for(row).model_dump() for row in sources},
                         **extras,
                     )
-                    if run.error or run.warnings or run.gate.get("action") == "defer":
+                    if run.error or run.gate.get("action") == "defer":
                         failure = classify(run, used_cookie=cookie is not None, minimum=self.config.toolchain.min_ytdlp_version)
-                    blocking = failure and (
-                        (run.error and failure.category != Category.DEGRADABLE_POSTPROCESS)
-                        or failure.category in (Category.COOKIE_INVALID, Category.NOT_READY)
-                    )
-                    if blocking:
+                    if failure and failure.category != Category.DEGRADABLE_POSTPROCESS:
                         if failure.category == Category.TRANSIENT_NETWORK:
                             partials = [path for path in workspace.glob("input.*") if ".part" in path.name or path.suffix == ".ytdl"]
                             if partials:

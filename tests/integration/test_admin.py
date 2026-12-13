@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 
@@ -7,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from podhub.cli import main
 from podhub.core.services import Services
-from podhub.db.repositories import claim_video
+from podhub.db.connection import set_meta
+from podhub.db.repositories import claim_video, start_attempt
 from podhub.domain.models import stamp
 from podhub.errors.taxonomy import classify
 from podhub.main import create_app
@@ -319,3 +321,78 @@ async def test_overview_shows_kpis_activity_and_conditional_alerts(services, sou
             conn.execute("UPDATE sources SET consecutive_failures=2,last_error_message='429 rate limited' WHERE id=?", (sid,))
         alerted = client.get("/admin").text
         assert "Attention needed" in alerted and "2 failures" in alerted and "429 rate limited" in alerted
+
+
+async def test_dispatch_status_and_queue_recovery_actions(services, source_factory):
+    services.add_video(await source_factory(), VIDEO)
+    assert services.dispatch_status()["next_doctor_check_at"] is None
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        csrf = csrf_headers(client)
+        with services.db.transaction() as conn:
+            set_meta(conn, "last_doctor_tick", stamp())
+            services.breakers.trip(conn, "local", classify(RunResult(error={"msg": "ffprobe not found"})))
+        overview = client.get("/admin/status").text
+        assert ">Blocked</strong>" in overview and overview.count("Blocked by local health") == 2
+        assert "Waiting for pacing" not in overview
+        queue = client.get("/admin/videos").text
+        assert "ffprobe not found" in queue and "Next doctor check" in queue and "Run Doctor Check" in queue
+        with services.db.transaction() as conn:
+            services.breakers.trip(conn, "global", classify(RunResult(error={"msg": "Too many requests"})))
+        services.pause(True)
+        queue = client.get("/admin/videos").text
+        assert "Paused by administrator" in queue and "Resume" in queue
+        assert "Too many requests" in queue and "Next probe eligible" in queue and "Reset" in queue
+        assert "Run Doctor Check" in queue
+        response = client.post("/admin/system", data={"action": "doctor"}, headers=csrf)
+        assert ">Paused</strong>" in response.text
+        response = client.post("/admin/system", data={"action": "resume"}, headers=csrf)
+        assert "Blocked by global cooldown" in response.text
+        response = client.post("/admin/system", data={"action": "reset", "key": "global"}, headers=csrf)
+        assert ">Running</strong>" in response.text
+        assert 'aria-label="Dispatch status"' not in client.get("/admin/videos").text
+
+
+def test_nonblocking_warning_summary_is_bounded(services):
+    sample = "n challenge solving failed: Some formats may be missing"
+    latest = stamp()
+    with services.db.transaction() as conn:
+        for kind, ended, warnings in [
+            ("download", stamp(seconds=-8 * 86400), [sample]), ("doctor", latest, [sample]),
+            ("discovery", stamp(seconds=-60), ["nsig extraction failed"]),
+            ("download", latest, [sample, "missing PO token"]),
+        ]:
+            attempt = start_attempt(conn, kind)
+            conn.execute("UPDATE attempts SET outcome='ok',ended_at=?,warnings_json=? WHERE id=?",
+                         (ended, json.dumps(warnings), attempt))
+    status = services.dispatch_status()
+    assert status["effective_state"] == "running"
+    assert status["extraction_warnings"] == {"count": 2, "latest_at": latest, "sample": sample}
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        overview = client.get("/admin").text
+        assert "Non-blocking JS/extraction warnings" in overview and "yt-dlp-ejs" in overview
+        assert ">Running</strong>" in overview
+    with services.db.transaction() as conn:
+        for _ in range(50):
+            attempt = start_attempt(conn, "download")
+            conn.execute("UPDATE attempts SET outcome='ok',ended_at=? WHERE id=?", (stamp(), attempt))
+    assert services.dispatch_status()["extraction_warnings"] is None
+
+
+def test_dispatch_tracks_half_open_probe_reservation(services):
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+        conn.execute("UPDATE circuit_breakers SET open_until=?", (stamp(seconds=-1),))
+        services.breakers.refresh(conn)
+    assert services.dispatch_status()["effective_state"] == "running"
+    with services.db.transaction() as conn:
+        attempt = start_attempt(conn, "download")
+        services.breakers.reserve(conn, ("global",), attempt)
+    assert services.dispatch_status()["effective_state"] == "blocked"
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        for path in ("/admin", "/admin/videos"):
+            page = client.get(path).text
+            assert "Waiting for a successful probe" in page
+            assert "Next probe eligible" not in page
+    with services.db.transaction() as conn:
+        services.breakers.complete_probe(conn, attempt, None)
+    assert not services.dispatch_status()["blocking_breakers"]

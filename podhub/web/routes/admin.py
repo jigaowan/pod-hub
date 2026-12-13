@@ -192,8 +192,6 @@ def fmt_duration(seconds: int | None) -> str:
 def overview(request: Request, *, partial: bool = False) -> Response:
     s: Services = request.app.state.services
     with s.db.connect() as conn:
-        paused = get_meta(conn, "global_paused") == "1"
-        reason = get_meta(conn, "global_pause_reason")
         report = json.loads(get_meta(conn, "last_doctor", "{}"))
         attempts = conn.execute("SELECT * FROM attempts ORDER BY id DESC LIMIT 20").fetchall()
         last = conn.execute("SELECT max(ended_at) FROM attempts WHERE kind='download' AND outcome='ok'").fetchone()[0]
@@ -268,7 +266,7 @@ def overview(request: Request, *, partial: bool = False) -> Response:
     disk = s.disk_space()
     return render(
         request, "overview_panel.html" if partial else "overview.html",
-        nav="overview", title="Overview", paused=paused, reason=reason,
+        nav="overview", title="Overview", dispatch_status=s.dispatch_status(),
         breakers=breakers, open_breakers=open_breakers, failing_sources=failing_sources,
         problem_cookies=problem_cookies, report=report, attempts=attempts,
         last_download=age(last), counts=counts, source_stats=source_stats,
@@ -439,7 +437,7 @@ def videos_page(request: Request, status: str = "queue", page: int = Query(1, ge
         has_pacing_override = bool(get_meta(conn, "pacing_overrides"))
     return render(
         request, "videos.html", title="Videos & Queue", nav="videos", rows=rows[:100],
-        tabs=TABS, status=status, page=page, more=len(rows) > 100,
+        dispatch_status=s.dispatch_status(), tabs=TABS, status=status, page=page, more=len(rows) > 100,
         pacing=s.effective_pacing(), pacing_stats=s.pacing_stats(), has_pacing_override=has_pacing_override,
     )
 

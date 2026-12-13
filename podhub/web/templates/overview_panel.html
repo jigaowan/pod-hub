@@ -1,10 +1,12 @@
 {% from "macros.html" import action, attempts_table with context %}
+{% set paused = dispatch_status.paused %}
+{% set state = dispatch_status.effective_state %}
 <div id="overview-panel" hx-get="/admin/status" hx-trigger="every 15s" hx-swap="outerHTML">
   <section class="panel status-line" aria-label="Service status">
     <div class="status-meta">
-      <strong class="badge {{ 'warn' if paused else 'good' }}">{{ 'Paused' if paused else 'Running' }}</strong>
+      <strong class="badge {{ 'good' if state == 'running' else 'warn' }}">{{ state|capitalize }}</strong>
       <span class="muted">Today: {{ pacing_stats.today_total }} downloads · History {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }}</span>
-      {% if reason %}<span class="warn-text">{{ reason }}</span>{% endif %}
+      {% if dispatch_status.summary %}<span class="warn-text">{{ dispatch_status.summary }}</span>{% endif %}
     </div>
     <div class="actions">
       <a class="button secondary" href="/admin/export/opml">OPML</a>
@@ -22,9 +24,20 @@
         <strong>Breaker · {{ row.key }}</strong>
         <span class="badge warn">{{ row.state|replace('_',' ') }}</span>
         {% if row.reason_message %}<span class="wrap">{{ row.reason_message }}</span>{% endif %}
-        {% if row.open_until %}<span class="muted">until {{ row.open_until[:19]|replace('T',' ') }} UTC</span>{% endif %}
+        {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
+        <span class="muted">Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC</span>
+        {% endif %}
+        {% if row.state == 'open' and row.open_until %}
+        <span class="muted">Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC</span>
+        {% elif row.state == 'half_open' %}
+        <span class="muted">Waiting for a successful probe</span>
+        {% endif %}
       </div>
+      {% if row.key == 'local' %}
+      {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
+      {% else %}
       {{ action('/admin/system', 'reset', 'Reset', 'key', row.key, 'secondary') }}
+      {% endif %}
     </div>
     {% endfor %}
     {% for row in problem_cookies %}
@@ -63,7 +76,7 @@
     <a class="panel kpi-card" href="/admin/videos?status=queue">
       <span class="kpi-label">Queue</span>
       <strong class="kpi-value">{{ counts.queue }}</strong>
-      <span class="kpi-sub">{% if counts.running %}{{ counts.running }} downloading now{% elif counts.queue %}Waiting for pacing / schedule{% else %}Queue is idle{% endif %}</span>
+      <span class="kpi-sub">{% if dispatch_status.summary %}{{ dispatch_status.summary }}{% elif counts.running %}{{ counts.running }} downloading now{% elif counts.queue %}Waiting for pacing / schedule{% else %}Queue is idle{% endif %}</span>
     </a>
     <a class="panel kpi-card" href="/admin/videos?status={{ 'failed' if counts.failed else 'unavailable' }}">
       <span class="kpi-label">Issues</span>
@@ -141,6 +154,12 @@
       <h2>System Health</h2>
       {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
     </div>
+    {% set warnings = dispatch_status.extraction_warnings %}
+    {% if warnings %}
+    <p class="warn-text wrap">Non-blocking JS/extraction warnings in {{ warnings.count }} recent attempts.
+      Latest {{ warnings.latest_at[:19]|replace('T',' ') }} UTC · {{ warnings.sample }}
+      Consider updating yt-dlp and yt-dlp-ejs.</p>
+    {% endif %}
     <dl class="health-grid">
       <div><dt>yt-dlp</dt><dd>{{ report.ytdlp_version or 'Unchecked' }}</dd></div>
       <div><dt>FFmpeg</dt><dd>{{ report.ffmpeg_version or 'Unchecked' }}</dd></div>

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
-from podhub.core.discovery import list_entries, normalize_source
+from podhub.core.discovery import SourceError, list_entries, normalize_source
 from podhub.db.connection import get_meta, set_meta
 from podhub.db.repositories import start_attempt
 from podhub.domain.enums import SourceKind
 from podhub.domain.models import SourceIdentity, stamp
 from podhub.domain.policy import SourcePolicy
 from podhub.ytdlp.rss import AtomResult, fetch_atom
+from podhub.ytdlp.runner import RunResult
 
-from conftest import CHANNEL, OTHER, THIRD, VIDEO
+from conftest import CHANNEL, COOKIES, OTHER, THIRD, VIDEO
 
 
 async def test_atom_conditionals_and_exact_timestamp():
@@ -270,3 +272,61 @@ async def test_stale_inflight_history_scan_cannot_overwrite_restart(services, mo
         # Stale short page must NOT clear the newly requested history_scan.
         assert get_meta(conn, f"history_scan:{sid}") == "1"
         assert get_meta(conn, f"history_cursor:{sid}") == ""
+
+
+@pytest.mark.parametrize("error, scope", [
+    ({"http_status": 429}, "global"), ({"exc_class": "ToolchainError"}, "local"),
+    ({"exc_class": "TimeoutError"}, "video"),
+])
+async def test_scan_failure_scope(services, error, scope):
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Playlist", url), url, services.config.defaults)
+
+    async def fail(mode, **kwargs):
+        return RunResult(error=error, warnings=["n challenge solving failed"])
+
+    services.runner.run = fail
+    with services.db.transaction() as conn:
+        attempt = start_attempt(conn, "discovery", sid)
+        conn.execute("UPDATE sources SET consecutive_failures=2")
+    await services.discovery.sync(services.source(sid), attempt)
+    assert services.source(sid)["consecutive_failures"] == (3 if scope == "video" else 2)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT scope FROM attempts WHERE id=?", (attempt,)).fetchone()[0] == scope
+    assert services.dispatch_status()["effective_state"] == ("running" if scope == "video" else "blocked")
+
+
+@pytest.mark.parametrize("mode", ["resolve", "list", "probe"])
+async def test_silent_cookie_invalidation(services, mode):
+    cid = services.save_cookie("Login", COOKIES)
+    original = services.runner.run
+
+    async def warn(command, **kwargs):
+        result = await original(command, **kwargs)
+        if command == mode:
+            result.warnings.append("Cookies have likely been rotated")
+        return result
+
+    services.runner.run = warn
+    if mode == "resolve":
+        with pytest.raises(SourceError, match="cookies"):
+            await services.preview("@example", SourceKind.CHANNEL, cid)
+        assert [call[0] for call in services.runner.calls] == ["resolve", "list"]
+    elif mode == "list":
+        url = "https://www.youtube.com/playlist?list=PLplaylist"
+        sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Playlist", url), url,
+                                        SourcePolicy(fetch_history=True), cookie_id=cid)
+        with services.db.transaction() as conn:
+            set_meta(conn, f"history_cursor:{sid}", "21")
+            attempt = start_attempt(conn, "discovery", sid, cookie_id=cid)
+        await services.discovery.sync(services.source(sid), attempt)
+        assert services.source(sid)["last_ok_at"] is None
+        with services.db.connect() as conn:
+            assert get_meta(conn, f"history_cursor:{sid}") == "21"
+    else:
+        assert not await services.validate_cookie(cid, VIDEO)
+    assert services.cookies()[0]["status"] == "expired"
+    assert services.cookies()[0]["last_ok_at"] is None
+    assert services.dispatch_status()["effective_state"] == "running"
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT category FROM attempts ORDER BY id DESC").fetchone()[0] == "cookie_invalid"

@@ -9,6 +9,10 @@ from pathlib import Path
 from podhub.ytdlp.runner import stop_group
 
 
+class ToolchainError(RuntimeError):
+    pass
+
+
 class CorruptedArtifact(ValueError):
     pass
 
@@ -40,10 +44,13 @@ def faststart(path: Path) -> bool:
 async def validate_media(ffprobe: str, path: Path, expected: float | None = None) -> MediaInfo:
     if not path.is_file() or path.stat().st_size < 16 * 1024:
         raise CorruptedArtifact("missing audio or file smaller than 16 KiB")
-    process = await asyncio.create_subprocess_exec(
-        ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", "--", str(path.absolute()),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
-    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", "--", str(path.absolute()),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+    except OSError as exc:
+        raise ToolchainError(f"Cannot start ffprobe: {exc}") from exc
     try:
         output, error = await asyncio.wait_for(process.communicate(), 30)
     except TimeoutError as exc:

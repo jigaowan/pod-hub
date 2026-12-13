@@ -19,11 +19,11 @@ from podhub.core.attempts import finish_attempt, interrupt_attempt
 from podhub.core.notifications import Notifier
 from podhub.db.connection import Database, get_meta, set_meta
 from podhub.db.repositories import activate_video, policy_for, start_attempt, upsert_video
-from podhub.domain.enums import Category, SourceKind
+from podhub.domain.enums import Scope, SourceKind
 from podhub.domain.models import SourceIdentity, parse_date, stamp, utc_now
 from podhub.domain.policy import SourcePolicy
 from podhub.errors.breaker import Breakers
-from podhub.errors.taxonomy import classify
+from podhub.errors.taxonomy import Classification, classify, has_cookie_invalidation
 from podhub.storage.cookies import copy_cookie
 from podhub.storage.paths import VIDEO_ID, YOUTUBE_HOSTS
 from podhub.ytdlp.rss import AtomResult, fetch_atom
@@ -31,7 +31,7 @@ from podhub.ytdlp.runner import RunResult, Runner, redact
 from podhub.ytdlp.shim import CHANNEL_ID, PLAYLIST_ID, version_parts
 
 log = logging.getLogger(__name__)
-NETWORK_GATES = ("global", "toolchain", "local")
+NETWORK_GATES = ("global", "local")
 
 
 class SourceError(ValueError):
@@ -152,6 +152,11 @@ class Discovery:
         if run.version and version_parts(run.version) < version_parts(minimum):
             run.error = {"exc_class": "ToolchainError", "msg": f"yt-dlp {run.version} is older than {minimum}"}
 
+    def scan_failure(self, run: RunResult, used_cookie: bool) -> Classification | None:
+        if not run.error and not (used_cookie and has_cookie_invalidation(run)):
+            return None
+        return classify(run, used_cookie=used_cookie, minimum=self.config.toolchain.min_ytdlp_version)
+
     async def preview(self, value: str, kind: SourceKind | None, cookie_id: int | None) -> Preview:
         selected_kind, url = normalize_source(value, kind)
         gates = (*NETWORK_GATES, f"cookie:{cookie_id}") if cookie_id is not None else NETWORK_GATES
@@ -174,10 +179,12 @@ class Discovery:
                 self.check_version(run)
                 if not run.error and run.result:
                     identity = SourceIdentity(**{key: run.result.get(key) for key in SourceIdentity.__dataclass_fields__})
+                    warnings = run.warnings
                     run = await self.runner.run(
                         "list", url=listing_url(identity.kind, identity.external_id, identity.normalized_url),
                         limit=20, on_entry=lambda item: entries.append(item) is None, **extras,
                     )
+                    run.warnings[:0] = warnings
                     self.check_version(run)
                 if identity is None and not run.error:
                     run.error = {"msg": "could not resolve the source"}
@@ -187,17 +194,15 @@ class Discovery:
             raise
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
-        failure = classify(run, used_cookie=bool(cookie)) if run.error or run.warnings else None
-        if failure and failure.category == Category.COOKIE_INVALID:
-            run.error = {"msg": failure.reason}
+        failure = self.scan_failure(run, bool(cookie))
         with self.db.transaction() as conn:
             _, events = finish_attempt(
-                conn, self.breakers, attempt, run, "error" if run.error else "ok",
-                failure if run.error else None, cookie_id,
+                conn, self.breakers, attempt, run, "error" if failure else "ok",
+                failure, cookie_id,
                 cookie_updated_at=cookie["updated_at"] if cookie else None,
             )
         await self.notifier.send(events)
-        if run.error or identity is None:
+        if failure or identity is None:
             raise SourceError((failure.reason if failure else "could not resolve the source"))
         return Preview(identity, entries)
 
@@ -292,9 +297,7 @@ class Discovery:
                 deep = not rss_fallback and not early
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
-        failure = classify(run, used_cookie=bool(cookie_id), minimum=self.config.toolchain.min_ytdlp_version) if run.error or run.warnings else None
-        if failure and failure.category == Category.COOKIE_INVALID:
-            run.error = {"msg": failure.reason}
+        failure = self.scan_failure(run, bool(cookie_id))
         now = utc_now()
         with self.db.transaction() as conn:
             current = conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone()
@@ -302,15 +305,17 @@ class Discovery:
                 current_policy = policy_for(current)
                 next_check = stamp(now, seconds=current["check_interval_s"] * random.uniform(0.85, 1.15))
                 next_check_overridden = current["next_check_at"] != source["next_check_at"]
-                if run.error:
-                    failures = current["consecutive_failures"] + 1
-                    next_check = stamp(now, seconds=min(max(21600, current["check_interval_s"]), current["check_interval_s"] * 2 ** min(failures, 6)))
+                if failure:
+                    failures = current["consecutive_failures"]
+                    if failure.scope not in (Scope.LOCAL, Scope.GLOBAL):
+                        failures += 1
+                        interval = current["check_interval_s"]
+                        next_check = stamp(now, seconds=min(max(21600, interval), interval * 2 ** min(failures, 6)))
                     conn.execute(
                         """UPDATE sources SET last_checked_at=?,next_check_at=?,consecutive_failures=?,
                            last_error_category=?,last_error_message=?,updated_at=? WHERE id=?""",
                         (stamp(now), current["next_check_at"] if next_check_overridden else next_check, failures,
-                         failure.category if failure else None,
-                         failure.reason if failure else None, stamp(now), current["id"]),
+                         failure.category, failure.reason, stamp(now), current["id"]),
                     )
                 else:
                     active_cookie = bool(
@@ -347,8 +352,8 @@ class Discovery:
                     if deep:
                         set_meta(conn, f"last_deep:{source['id']}", stamp(now))
             _, events = finish_attempt(
-                conn, self.breakers, attempt, run, "error" if run.error else "ok",
-                failure if run.error else None, cookie_id, cookie_updated_at=cookie_updated_at,
+                conn, self.breakers, attempt, run, "error" if failure else "ok",
+                failure, cookie_id, cookie_updated_at=cookie_updated_at,
             )
         await self.notifier.send(events)
 

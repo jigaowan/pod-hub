@@ -4,6 +4,37 @@
 <nav class="tabs" aria-label="Video status">
   {% for key, value in tabs.items() %}<a href="?status={{ key }}" {% if status == key %}aria-current="page"{% endif %}>{{ value[0] }}</a>{% endfor %}
 </nav>
+{% if dispatch_status.effective_state != 'running' %}
+<section class="panel alert-panel stack" aria-label="Dispatch status">
+  <h2>Queue · {{ dispatch_status.effective_state|capitalize }}</h2>
+  {% if dispatch_status.paused %}
+  <div class="alert-item">
+    <strong>{{ dispatch_status.summary }}</strong>
+    {{ action('/admin/system', 'resume', 'Resume', variant='secondary') }}
+  </div>
+  {% endif %}
+  {% for row in dispatch_status.blocking_breakers %}
+  <div class="alert-item">
+    <div class="wrap">
+      <strong>{{ 'Local health' if row.key == 'local' else 'Global rate limit' }} · {{ row.state|replace('_',' ') }}</strong>
+      {{ row.reason_message or row.reason_category or '' }}
+      {% if row.key == 'local' and dispatch_status.next_doctor_check_at %}
+      <span class="muted">Next doctor check {{ dispatch_status.next_doctor_check_at[:19]|replace('T',' ') }} UTC</span>
+      {% elif row.state == 'open' and row.open_until %}
+      <span class="muted">Next probe eligible {{ row.open_until[:19]|replace('T',' ') }} UTC</span>
+      {% elif row.state == 'half_open' %}
+      <span class="muted">Waiting for a successful probe</span>
+      {% endif %}
+    </div>
+    {% if row.key == 'local' %}
+    {{ action('/admin/system', 'doctor', 'Run Doctor Check', variant='secondary') }}
+    {% else %}
+    {{ action('/admin/system', 'reset', 'Reset', 'key', row.key, 'secondary') }}
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
 <section class="panel">
   <details>
     <summary>Queue Pacing · Today: {{ pacing_stats.today_total }} total, {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }} history{% if has_pacing_override %} (custom){% endif %}</summary>

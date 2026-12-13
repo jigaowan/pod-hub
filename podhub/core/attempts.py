@@ -7,7 +7,7 @@ from podhub.core.notifications import Transition
 from podhub.domain.enums import Category, Scope
 from podhub.domain.models import stamp
 from podhub.errors.breaker import Breakers
-from podhub.errors.taxonomy import Classification
+from podhub.errors.taxonomy import Classification, cookie_failure, has_cookie_invalidation
 from podhub.ytdlp.runner import RunResult
 
 
@@ -40,30 +40,26 @@ def finish_attempt(
         cookie_stale = row is None or row["updated_at"] != cookie_updated_at
     transitions = []
     key = None
-    if failure and outcome != "ok":
-        failure = breakers.correlate(conn, failure)
-        conn.execute(
-            "UPDATE attempts SET category=?,scope=?,confidence=? WHERE id=?",
-            (failure.category, failure.scope, failure.confidence, attempt),
-        )
-        if failure.scope == Scope.COOKIE and cookie_id:
-            if not cookie_stale:
-                key = f"cookie:{cookie_id}"
-        elif failure.scope not in (Scope.VIDEO, Scope.COOKIE):
-            key = failure.scope
-        if key and (event := breakers.trip(conn, key, failure, run.version)):
+    gate_failure = failure if outcome != "ok" else None
+    if cookie_id and outcome == "ok" and not cookie_stale and has_cookie_invalidation(run):
+        gate_failure = cookie_failure()
+    if gate_failure:
+        if gate_failure.scope == Scope.COOKIE and cookie_id and not cookie_stale:
+            key = f"cookie:{cookie_id}"
+        elif gate_failure.scope in (Scope.GLOBAL, Scope.LOCAL):
+            key = gate_failure.scope
+        if key and (event := breakers.trip(conn, key, gate_failure)):
             transitions.append(event)
-    if cookie_id and outcome == "ok" and not cookie_stale:
+    elif cookie_id and outcome == "ok" and not cookie_stale:
         conn.execute(
             "UPDATE cookie_profiles SET last_ok_at=? WHERE id=? AND status IN ('active','suspect')",
             (ended, cookie_id),
         )
-    used_toolchain = bool(run.version)
     if outcome in ("ok", "deferred") or (outcome == "skipped" and run.probe):
-        transitions.extend(breakers.complete_probe(conn, attempt, key, used_toolchain=used_toolchain))
+        transitions.extend(breakers.complete_probe(conn, attempt, key))
     elif run.error.get("http_status") not in (429, 403) and failure and failure.category in (
         Category.PERMANENT_UNAVAILABLE, Category.SOFT_UNAVAILABLE, Category.AUTH_REQUIRED,
     ):
-        transitions.extend(breakers.complete_probe(conn, attempt, key, used_toolchain=used_toolchain))
+        transitions.extend(breakers.complete_probe(conn, attempt, key))
     breakers.release(conn, attempt)
     return failure, transitions
