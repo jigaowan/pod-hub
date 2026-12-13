@@ -4,6 +4,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 
+import httpx
 from fastapi.testclient import TestClient
 
 from podhub.cli import main
@@ -396,3 +397,50 @@ def test_dispatch_tracks_half_open_probe_reservation(services):
     with services.db.transaction() as conn:
         services.breakers.complete_probe(conn, attempt, None)
     assert not services.dispatch_status()["blocking_breakers"]
+
+
+def test_notification_settings(services, monkeypatch):
+    sent = []
+
+    async def post(self, url, *, headers, content):
+        sent.append((url, headers, json.loads(content)))
+        return httpx.Response(202)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    path = "/admin/cookies"
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        csrf = csrf_headers(client)
+
+        def action(name, **values):
+            response = client.post(path, data={"action": name, **values}, headers=csrf)
+            assert "hidden-token" not in response.text
+            return response
+
+        page = client.get(path).text
+        assert "<h1>Settings</h1>" in page and 'id="header-row-template"' in page
+        assert "Webhook URL is not configured." in action("notify_test").text
+        url = "https://example.org/notify"
+        template = '{"body":"{{title}} / {{event}}"}'
+        saved = action("notify_save", webhook_url=url, header_key=["Authorization", "X-Other", ""],
+                       header_value=["hidden-token", "second-secret", ""])
+        assert saved.history[0].status_code == 303 and saved.url.query == b"notify=saved"
+        assert "second-secret" not in saved.text and "Saved — leave blank to keep" in saved.text
+        assert 'value="Authorization"' in saved.text and "Reset Defaults" in saved.text
+        for keys, values in [(["new"], [""]), (["X", "x"], ["1", "2"]), (["Bad Name"], ["hidden-token"]),
+                             (["Authorization"], ["bad\nvalue"]), (["a"], ["a", "b"])]:
+            assert action("notify_save", header_key=keys, header_value=values).status_code == 400
+        assert action("notify_save", webhook_url="invalid").status_code == 400
+        assert action("notify_save", webhook_body_template="[]").status_code == 400
+        updated = action("notify_save", webhook_url=url, header_key="authorization", header_value="",
+                         webhook_body_template=template)
+        assert "<details open>" in updated.text and "X-Other" not in updated.text
+        config = services.effective_config_redacted()["notify"]
+        assert config["webhook_headers_json"] == config["webhook_url"] == "<redacted>"
+        assert config["webhook_body_template"] == template
+        assert "Sent (HTTP 202)" in action("notify_test", webhook_url="invalid").text
+        assert services.last_notify_test()["ok"]
+        assert sent == [(url, {"authorization": "hidden-token", "Content-Type": "application/json; charset=utf-8"},
+                         {"body": "Pod Hub · Test notification / test"})]
+        assert "Reset Defaults" not in action("notify_reset").text
+        assert services.last_notify_test() is None
+        assert not services.has_notify_override() and services.effective_notify() == services.config.notify

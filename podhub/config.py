@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any, Self
@@ -98,13 +99,53 @@ class Disk(SettingsModel):
 class Notify(SettingsModel):
     webhook_url: str = ""
     webhook_headers_json: str = ""
+    webhook_body_template: str = ""
+
+    @field_validator("webhook_url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            url = urlsplit(value)
+            if (url.scheme not in ("http", "https") or not url.hostname
+                    or re.search(r"[\s\x00-\x1f\x7f]", value)):
+                raise ValueError("Invalid HTTP or HTTPS webhook URL")
+            _ = url.port  # Reject malformed and out-of-range ports.
+        return value
 
     @field_validator("webhook_headers_json")
     @classmethod
     def validate_headers(cls, value: str) -> str:
-        headers = json.loads(value) if value else {}
-        if not isinstance(headers, dict) or any(not isinstance(item, str) for item in headers.values()):
-            raise ValueError("webhook headers must be a JSON object of strings")
+        def check_pairs(pairs: list[tuple[str, Any]]) -> dict[str, str]:
+            headers = {}
+            for key, item in pairs:
+                if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+                    raise ValueError("Invalid webhook header name")
+                if key.lower() in headers:
+                    raise ValueError("Duplicate webhook header name")
+                if not isinstance(item, str) or "\r" in item or "\n" in item:
+                    raise ValueError("Invalid webhook header value")
+                headers[key.lower()] = item
+            return headers
+
+        if value and not isinstance(json.loads(value, object_pairs_hook=check_pairs), dict):
+            raise ValueError("Webhook headers must be a JSON object of strings")
+        return value
+
+    @field_validator("webhook_body_template")
+    @classmethod
+    def validate_template(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return value
+        try:
+            body = json.loads(value)
+            # Python's JSON decoder also accepts non-finite numbers.
+            json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            raise ValueError("Webhook body template must be valid UTF-8 JSON") from None
+        if not isinstance(body, dict):
+            raise ValueError("Webhook body template must be a JSON object")
         return value
 
 

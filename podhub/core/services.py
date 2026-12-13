@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import httpx
 
-from podhub.config import Config, Pacing
+from podhub.config import Config, Notify, Pacing
 from podhub.core.attempts import finish_attempt, interrupt_attempt
 from podhub.core.discovery import Discovery, NETWORK_GATES, Preview, SourceError, cookie_for
 from podhub.core.downloader import Downloader
@@ -81,7 +81,7 @@ class Services:
         self.db = Database(config.paths.state_dir)
         self.runner = runner if runner is not None else Runner(config)
         self.breakers = Breakers(config.breaker)
-        self.notifier = Notifier(config.notify)
+        self.notifier = Notifier(self.effective_notify)
         self.registry = registry if registry is not None else PostProcessorRegistry()
         self.worker = PostprocessWorker(config.paths, self.db, self.registry)
         self.discovery = Discovery(config, self.db, self.runner, self.breakers, self.notifier)
@@ -674,8 +674,61 @@ class Services:
             set_meta(conn, "pacing_rev", str(int(get_meta(conn, "pacing_rev") or "0") + 1))
         return self.config.pacing
 
+    def _notify_settings(self, conn: sqlite3.Connection) -> Notify:
+        raw = get_meta(conn, "notify_overrides")
+        return Notify.model_validate_json(raw) if raw else self.config.notify
+
+    def effective_notify(self) -> Notify:
+        with self.db.connect() as conn:
+            return self._notify_settings(conn)
+
+    def has_notify_override(self) -> bool:
+        with self.db.connect() as conn:
+            return bool(get_meta(conn, "notify_overrides"))
+
+    def update_notify(
+        self, webhook_url: str, header_rows: list[tuple[str, str]], body_template: str = "",
+    ) -> Notify:
+        with self.db.transaction() as conn:
+            saved = json.loads(self._notify_settings(conn).webhook_headers_json or "{}")
+            existing = {key.lower(): value for key, value in saved.items()}
+            headers = {}
+            seen = set()
+            for key, value in header_rows:
+                if not key and not value:
+                    continue
+                name = key.lower()
+                if name in seen:
+                    raise ValueError("Duplicate webhook header name")
+                seen.add(name)
+                if not value and name not in existing:
+                    raise ValueError("Enter a value for each new webhook header")
+                headers[key] = value or existing[name]
+            settings = Notify.model_validate({
+                "webhook_url": webhook_url,
+                "webhook_headers_json": json.dumps(headers) if headers else "",
+                "webhook_body_template": body_template,
+            })
+            set_meta(conn, "notify_overrides", settings.model_dump_json())
+        return settings
+
+    def reset_notify(self) -> Notify:
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM meta WHERE key IN ('notify_overrides','last_notify_test')")
+        return self.config.notify
+
+    async def test_notification(self) -> tuple[bool, str]:
+        ok, message = await self.notifier.send_test()
+        with self.db.transaction() as conn:
+            set_meta(conn, "last_notify_test", json.dumps({"ok": ok, "message": message, "tested_at": stamp()}))
+        return ok, message
+
+    def last_notify_test(self) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            return json.loads(get_meta(conn, "last_notify_test", "null"))
+
     def effective_config_redacted(self) -> dict[str, Any]:
-        data = self.config.redacted()
+        data = self.config.model_copy(update={"notify": self.effective_notify()}).redacted()
         data["pacing"] = self.effective_pacing().model_dump(mode="json")
         return data
 

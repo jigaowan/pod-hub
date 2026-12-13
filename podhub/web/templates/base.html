@@ -19,7 +19,7 @@
       <span class="version" title="Pod Hub version">{{ app_version }}</span>
     </div>
     <nav aria-label="Management">
-      {% for key, label, url in [('overview','Overview','/admin'),('sources','Sources','/admin/sources'),('videos','Videos & Queue','/admin/videos'),('cookies','Cookies & Config','/admin/cookies')] %}
+      {% for key, label, url in [('overview','Overview','/admin'),('sources','Sources','/admin/sources'),('videos','Videos & Queue','/admin/videos'),('cookies','Settings','/admin/cookies')] %}
       <a href="{{ url }}" {% if nav == key %}aria-current="page"{% endif %}>{{ label }}</a>
       {% endfor %}
     </nav>

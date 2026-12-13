@@ -97,16 +97,29 @@ def activate_video(
             )
 
 
-def expire_deadlines(conn: sqlite3.Connection, now: str) -> None:
-    conn.execute(
+def wanted_source_title(conn: sqlite3.Connection, video_id: str) -> str | None:
+    row = conn.execute(
+        """SELECT s.title FROM sources s JOIN source_entries e ON e.source_id=s.id
+           WHERE e.video_id=? AND e.state='wanted' ORDER BY s.enabled DESC, s.id LIMIT 1""",
+        (video_id,),
+    ).fetchone()
+    return row["title"] if row else None
+
+
+def expire_deadlines(conn: sqlite3.Connection, now: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
         """UPDATE videos SET state=CASE WHEN state='deferred' AND last_category='not_ready' THEN 'unavailable' ELSE 'failed' END,
            next_attempt_at=NULL, updated_at=?
            WHERE state IN ('pending','deferred') AND give_up_at<=?
              AND (attempt_count>0 OR state='deferred' OR last_category IS NOT NULL OR category_attempts_json!='{}')
-             AND EXISTS (SELECT 1 FROM source_entries e WHERE e.video_id=videos.video_id AND e.state='wanted')""",
+             AND EXISTS (SELECT 1 FROM source_entries e WHERE e.video_id=videos.video_id AND e.state='wanted')
+           RETURNING video_id, title, last_category, last_error, state""",
         (now, now),
-    )
-
+    ).fetchall()
+    return [
+        {**dict(row), "source_title": wanted_source_title(conn, row["video_id"])}
+        for row in rows if row["state"] == "failed"
+    ]
 
 
 def claim_video(conn: sqlite3.Connection, now: str, *, min_priority: int = 0) -> tuple[sqlite3.Row, int] | None:

@@ -44,13 +44,15 @@ class Breakers:
                  context_json=excluded.context_json,updated_at=excluded.updated_at""",
             (key, state, until, count, failure.category, failure.reason, stamp(now), json.dumps(context), stamp(now)),
         )
+        subject = None
         if key.startswith("cookie:"):
-            conn.execute(
-                "UPDATE cookie_profiles SET status='expired',last_fail_at=?,updated_at=? WHERE id=?",
+            profile = conn.execute(
+                "UPDATE cookie_profiles SET status='expired',last_fail_at=?,updated_at=? WHERE id=? RETURNING name",
                 (stamp(now), stamp(now), int(key.split(":")[1])),
-            )
+            ).fetchone()
+            subject = profile["name"] if profile else None
         if previous == "closed":
-            return Transition(key, state, failure.category, failure.reason)
+            return Transition(key, state, failure.category, failure.reason, subject=subject)
         return None
 
     def refresh(self, conn: sqlite3.Connection) -> None:

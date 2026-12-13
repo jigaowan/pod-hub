@@ -134,3 +134,5 @@ dialog::backdrop { background: #0008; }
 .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .6rem 1rem; margin: 0; }
 .health-grid dt { font-size: .82rem; margin-bottom: .15rem; }
 .health-grid dd { font-size: .92rem; }
+.webhook-header label { flex: 1 1 14rem; min-width: 0; }
+.webhook-header input { width: 100%; }

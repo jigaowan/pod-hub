@@ -588,7 +588,7 @@ async def test_valid_audio_survives_cookie_warning(services, source_factory, sam
         assert (services.config.paths.output_dir / path).read_bytes() == sample_media.read_bytes()
     assert services.cookies()[0]["last_ok_at"] is None
     assert services.cookies()[0]["status"] == ("suspect" if stale else "expired")
-    assert [e.key for e in events] == ([] if stale else [f"cookie:{cid}"])
+    assert [(e.key, e.subject) for e in events] == ([] if stale else [(f"cookie:{cid}", "Login")])
     assert services.dispatch_status()["effective_state"] == "running"
 
 
@@ -724,3 +724,54 @@ async def test_migration_3(services, reason, local, paused):
     await services.reset_breaker("toolchain")
     with services.db.connect() as conn:
         assert not conn.execute("SELECT 1 FROM circuit_breakers WHERE key='toolchain'").fetchone()
+
+
+async def test_terminal_download_notifies_only_on_updated_row(services, source_factory):
+    sid = await source_factory("My Channel")
+    services.add_video(sid, VIDEO)
+    events = []
+
+    async def notify(batch):
+        events.extend(batch)
+
+    services.notifier.send = notify
+    run = RunResult(error={"exc_class": "TimeoutError", "msg": "timed out"})
+    failure = classify(run)
+    for terminal in (False, True):
+        with services.db.transaction() as conn:
+            conn.execute("UPDATE videos SET title='Episode',next_attempt_at=NULL")
+            video, _ = claim_video(conn, stamp())
+            attempt = start_attempt(conn, "download", sid, VIDEO)
+        if terminal:
+            video = {**dict(video), "give_up_at": stamp(seconds=-60)}
+        await services.downloader.record_failure(video, sid, None, None, attempt, run, failure)
+        if not terminal:
+            assert not events
+    await services.downloader.record_failure(video, sid, None, None, attempt, run, failure)
+    assert [(e.key, e.state, e.subject, e.detail, e.category, e.reason) for e in events] == [
+        (f"video:{VIDEO}", "failed", "Episode", "My Channel", failure.category, failure.reason),
+    ]
+
+
+async def test_deadline_alert_once_excludes_unavailable(services, source_factory):
+    sid = await source_factory("My Channel")
+    services.add_video(sid, VIDEO)
+    services.add_video(sid, OTHER)
+    events = []
+
+    async def notify(batch):
+        events.extend(batch)
+
+    services.notifier.send = notify
+    with services.db.transaction() as conn:
+        for key in ("last_retention_at", "last_reconcile_at", "last_backup_at", "last_doctor_tick"):
+            set_meta(conn, key, stamp())
+        conn.execute("""UPDATE videos SET give_up_at=?,attempt_count=1,title='Episode',
+                        last_category='transient_network',last_error='timeout'""", (stamp(seconds=-60),))
+        conn.execute("UPDATE videos SET state='deferred',last_category='not_ready' WHERE video_id=?", (OTHER,))
+    scheduler = Scheduler(services)
+    await scheduler.tick()
+    await scheduler.tick()
+    assert [(e.key, e.state, e.subject, e.detail, e.category, e.reason) for e in events] == [
+        (f"video:{VIDEO}", "failed", "Episode", "My Channel", "transient_network", "timeout"),
+    ]

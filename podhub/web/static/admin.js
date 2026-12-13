@@ -1,5 +1,17 @@
 document.documentElement.classList.add("js");
 document.addEventListener("click", async (event) => {
+  const add = event.target.closest("[data-add-header]");
+  if (add) {
+    const rows = add.form.querySelector("[data-header-rows]");
+    rows.append(document.getElementById("header-row-template").content.cloneNode(true));
+    rows.lastElementChild.querySelector("input").focus();
+    return;
+  }
+  const remove = event.target.closest("[data-remove-header]");
+  if (remove) {
+    remove.closest(".webhook-header").remove();
+    return;
+  }
   const copy = event.target.closest("[data-copy]");
   if (copy) {
     const field = document.getElementById(copy.dataset.copy);

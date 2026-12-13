@@ -278,19 +278,32 @@ async def test_stale_inflight_history_scan_cannot_overwrite_restart(services, mo
     ({"http_status": 429}, "global"), ({"exc_class": "ToolchainError"}, "local"),
     ({"exc_class": "TimeoutError"}, "video"),
 ])
-async def test_scan_failure_scope(services, error, scope):
+@pytest.mark.parametrize("initial", [0, 2])
+async def test_scan_failure_scope(services, error, scope, initial):
     url = "https://www.youtube.com/playlist?list=PLplaylist"
     sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Playlist", url), url, services.config.defaults)
 
     async def fail(mode, **kwargs):
         return RunResult(error=error, warnings=["n challenge solving failed"])
 
+    events = []
+
+    async def notify(batch):
+        events.extend(batch)
+
+    services.notifier.send = notify
     services.runner.run = fail
     with services.db.transaction() as conn:
         attempt = start_attempt(conn, "discovery", sid)
-        conn.execute("UPDATE sources SET consecutive_failures=2")
+        conn.execute("UPDATE sources SET consecutive_failures=?", (initial,))
     await services.discovery.sync(services.source(sid), attempt)
-    assert services.source(sid)["consecutive_failures"] == (3 if scope == "video" else 2)
+    assert services.source(sid)["consecutive_failures"] == initial + (scope == "video")
+    if scope == "video":
+        assert [(e.key, e.state, e.subject) for e in events] == (
+            [] if initial else [(f"source:{sid}", "failed", "Playlist")]
+        )
+    else:
+        assert [(e.key, e.state) for e in events] == [(scope, "open")]
     with services.db.connect() as conn:
         assert conn.execute("SELECT scope FROM attempts WHERE id=?", (attempt,)).fetchone()[0] == scope
     assert services.dispatch_status()["effective_state"] == ("running" if scope == "video" else "blocked")

@@ -16,7 +16,7 @@ import httpx
 
 from podhub.config import Config
 from podhub.core.attempts import finish_attempt, interrupt_attempt
-from podhub.core.notifications import Notifier
+from podhub.core.notifications import Notifier, Transition
 from podhub.db.connection import Database, get_meta, set_meta
 from podhub.db.repositories import activate_video, policy_for, start_attempt, upsert_video
 from podhub.domain.enums import Scope, SourceKind
@@ -298,6 +298,7 @@ class Discovery:
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
         failure = self.scan_failure(run, bool(cookie_id))
+        source_event = None
         now = utc_now()
         with self.db.transaction() as conn:
             current = conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone()
@@ -308,6 +309,11 @@ class Discovery:
                 if failure:
                     failures = current["consecutive_failures"]
                     if failure.scope not in (Scope.LOCAL, Scope.GLOBAL):
+                        if run.error and failures == 0:
+                            source_event = Transition(
+                                f"source:{current['id']}", "failed", failure.category, failure.reason,
+                                subject=current["title"],
+                            )
                         failures += 1
                         interval = current["check_interval_s"]
                         next_check = stamp(now, seconds=min(max(21600, interval), interval * 2 ** min(failures, 6)))
@@ -355,6 +361,8 @@ class Discovery:
                 conn, self.breakers, attempt, run, "error" if failure else "ok",
                 failure, cookie_id, cookie_updated_at=cookie_updated_at,
             )
+            if source_event:
+                events.append(source_event)
         await self.notifier.send(events)
 
 

@@ -13,6 +13,54 @@
   <button name="action" value="save" class="fit">{{ 'Update Profile' if row else 'Create Profile' }}</button>
 </form>
 {% endmacro %}
+{% macro header_row(key='') %}
+<div class="control-row webhook-header">
+  <label>Key <input name="header_key" value="{{ key }}" spellcheck="false" autocomplete="off"></label>
+  <label>Value <input type="password" name="header_value" autocomplete="off"
+    placeholder="{{ 'Saved — leave blank to keep' if key else 'Header value' }}"></label>
+  <button type="button" class="secondary js-only" data-remove-header>Remove</button>
+</div>
+{% endmacro %}
+<section class="panel stack">
+  <h2>Notifications</h2>
+  {% if notify == 'saved' %}
+  <p role="status">Notification settings saved.</p>
+  {% elif notify == 'reset' %}
+  <p role="status">Notification defaults restored.</p>
+  {% elif notify == 'tested' and last_notify_test %}
+  <p role="status"><span class="badge {{ 'good' if last_notify_test.ok else 'warn' }}">{{ last_notify_test.message }}</span></p>
+  {% endif %}
+  <form method="post" action="/admin/cookies" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Webhook URL
+      <input name="webhook_url" type="url" value="{{ notify_url }}" placeholder="https://example.com/webhook">
+    </label>
+    <p class="field-hint">Only problems trigger alerts. Leave the URL blank to disable notifications.</p>
+    <h3>Custom Headers</h3>
+    <div data-header-rows class="stack">
+      {% for key in header_keys %}{{ header_row(key) }}{% endfor %}
+      {{ header_row() }}
+    </div>
+    <template id="header-row-template">{{ header_row() }}</template>
+    <button class="secondary fit js-only" type="button" data-add-header>Add Header</button>
+    <details{% if body_template %} open{% endif %}>
+      <summary>Custom JSON Body Template (optional)</summary>
+      <label>JSON object
+        <textarea name="webhook_body_template" rows="4" spellcheck="false"
+          placeholder='{% raw %}{"title": "{{title}}", "message": "{{message}}"}{% endraw %}'>{{ body_template }}</textarea>
+      </label>
+      <p class="field-hint">Use {% raw %}{{title}}, {{message}}, {{event}} and {{category}}{% endraw %} in string values.</p>
+    </details>
+    <div class="actions">
+      <button name="action" value="notify_save">Save Notifications</button>
+      <button class="secondary" name="action" value="notify_test" formnovalidate>Send Test Notification</button>
+      {% if has_notify_override %}
+      <button class="secondary" name="action" value="notify_reset" formnovalidate>Reset Defaults</button>
+      {% endif %}
+    </div>
+    <p class="field-hint">The test uses saved settings. Save any changes first.</p>
+  </form>
+</section>
 {% if validated in ['ok', 'failed'] %}
 <p role="status" class="panel">{{ 'Cookie validated.' if validated == 'ok' else 'Cookie validation failed. See Recent attempts on the Overview.' }}</p>
 {% endif %}

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from podhub.config import Config, load_config
+from podhub.config import Config, Notify, load_config
 from podhub.domain.policy import SourcePolicy
 from podhub.storage.paths import canonical_video, parse_video
 
@@ -44,3 +44,29 @@ def test_input_validation():
         parse_video(f"https://youtube.com.evil.example/watch?v={VIDEO}")
     with pytest.raises(ValueError, match="invalid title pattern"):
         SourcePolicy(title_include_regex="[")
+
+
+@pytest.mark.parametrize("url", ["ftp://example.com", "https:///path", "http://a b", "https://a\nb",
+                                 "https://a/\x7f", "https://a:bad", "example.com"])
+def test_invalid_webhook_url(url):
+    with pytest.raises(ValueError):
+        Notify(webhook_url=url)
+
+
+@pytest.mark.parametrize("headers", [
+    "[]", '{"X":1}', '{"X":"a","x":"b"}', '{"X":"a","X":"b"}', '{"":"a"}',
+    '{"Bad Key":"a"}', '{"A:B":"a"}', '{"Ü":"a"}', r'{"X":"a\r\nb"}', r'{"X\n":"a"}',
+])
+def test_invalid_webhook_headers(headers):
+    with pytest.raises(ValueError):
+        Notify(webhook_headers_json=headers)
+
+
+def test_notification_defaults_and_template():
+    assert Notify().webhook_url == ""
+    settings = Notify(webhook_url=" https://example.com ", webhook_body_template=' {"data":[]} ')
+    assert settings.webhook_url == "https://example.com"
+    assert settings.webhook_body_template == '{"data":[]}'
+    for invalid in ("[1]", "null", "{", '"string"', '{"n":NaN}', '{"n":1e999}', '{"n":Infinity}'):
+        with pytest.raises(ValueError):
+            Notify(webhook_body_template=invalid)

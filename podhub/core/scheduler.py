@@ -11,6 +11,7 @@ from typing import Any
 
 from podhub.core.attempts import interrupt_attempt
 from podhub.core.discovery import NETWORK_GATES, due_source
+from podhub.core.notifications import Transition
 from podhub.core.retention import reconcile, sweep
 from podhub.core.services import Services, doctor_interval
 from podhub.db.connection import get_meta, set_meta
@@ -157,7 +158,7 @@ class Scheduler:
         with services.db.transaction() as conn:
             if get_meta(conn, "global_paused") == "1" or not services.breakers.allowed(conn, NETWORK_GATES):
                 return
-            expire_deadlines(conn, stamp(now))
+            expired = expire_deadlines(conn, stamp(now))
             pacing_rev = get_meta(conn, "pacing_rev")
             if pacing_rev != self.pacing_rev:
                 self.pacing_rev = pacing_rev
@@ -187,6 +188,12 @@ class Scheduler:
                 attempt = None
         if attempt:
             self.spawn("download", services.downloader.execute(video, sid, attempt), download_claim=(video["video_id"], attempt))
+        if expired:
+            await services.notifier.send([
+                Transition(f"video:{row['video_id']}", "failed", row["last_category"], row["last_error"],
+                           subject=row["title"], detail=row["source_title"])
+                for row in expired
+            ])
         if self.tasks.get("discovery"):
             return
         with services.db.transaction() as conn:

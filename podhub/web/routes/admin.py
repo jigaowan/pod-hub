@@ -516,9 +516,13 @@ async def video_action(request: Request, vid: str) -> Response:
 
 
 @router.get("/cookies")
-def cookies_page(request: Request, validated: str = "") -> Response:
+def cookies_page(request: Request, validated: str = "", notify: str = "") -> Response:
     s: Services = request.app.state.services
-    return render(request, "cookies.html", title="Cookies & Config", nav="cookies", rows=s.cookies(),
+    settings = s.effective_notify()
+    return render(request, "cookies.html", title="Settings", nav="cookies", rows=s.cookies(),
+                  notify_url=settings.webhook_url, header_keys=list(json.loads(settings.webhook_headers_json or "{}")),
+                  body_template=settings.webhook_body_template, has_notify_override=s.has_notify_override(),
+                  notify=notify, last_notify_test=s.last_notify_test(),
                   config=json.dumps(s.effective_config_redacted(), indent=2), validated=validated)
 
 
@@ -527,6 +531,20 @@ async def cookies_action(request: Request) -> Response:
     s: Services = request.app.state.services
     async with checked_form(request) as form:
         action = text(form, "action")
+        if action == "notify_save":
+            rows = []
+            for key, value in zip(form.getlist("header_key"), form.getlist("header_value"), strict=True):
+                if not isinstance(key, str) or not isinstance(value, str):
+                    raise ValueError("Webhook header names and values must contain text")
+                rows.append((key, value))
+            s.update_notify(text(form, "webhook_url"), rows, text(form, "webhook_body_template"))
+            return redirect("/admin/cookies?notify=saved")
+        if action == "notify_test":
+            await s.test_notification()
+            return redirect("/admin/cookies?notify=tested")
+        if action == "notify_reset":
+            s.reset_notify()
+            return redirect("/admin/cookies?notify=reset")
         profile = number(form, "id")
         if action == "save":
             s.save_cookie(text(form, "name"), text(form, "contents"), text(form, "note"), profile)
