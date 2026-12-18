@@ -5,7 +5,7 @@
   <section class="panel status-line" aria-label="Service status">
     <div class="status-meta">
       <strong class="badge status-pill {{ 'good' if state == 'running' else ('bad' if state == 'blocked' else 'warn') }}">{{ state|capitalize }}</strong>
-      <span class="muted">Today: <strong class="ink">{{ pacing_stats.today_total }}</strong> downloads · History backfill <strong class="ink">{{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }}</strong></span>
+      <span class="muted">Rolling 24h · <strong class="ink">{{ pacing_stats.total }}/{{ pacing.daily_download_cap or '∞' }}</strong> download attempts · <strong class="ink">{{ pacing_stats.backfill }}</strong> history</span>
       {% if dispatch_status.summary %}<span class="warn-text">{{ dispatch_status.summary }}</span>{% endif %}
     </div>
     <div class="actions">
@@ -27,7 +27,7 @@
     <div class="alert-item">
       <div class="alert-body">
         <div class="alert-title">
-          <strong>{% if row.key == 'local' %}Local health check{% elif row.key == 'global' %}Global rate-limit cooldown{% else %}Breaker · {{ row.key }}{% endif %}</strong>
+          <strong>{% if row.key == 'local' %}Local health check{% elif row.key == 'global' %}Download cooldown{% else %}Breaker · {{ row.key }}{% endif %}</strong>
           <span class="badge bad">{{ row.state|replace('_',' ') }}</span>
         </div>
         {% if row.reason_message %}<p class="alert-detail wrap">{{ row.reason_message }}</p>{% endif %}

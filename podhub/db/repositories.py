@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
-from podhub.config import Config
-from podhub.db.connection import Database
+from podhub.config import Config, Pacing, normalize_pacing
+from podhub.db.connection import Database, get_meta
 from podhub.domain.models import parse_date, stamp, utc_now
 from podhub.domain.policy import SourcePolicy
+
+
+HISTORY_PRIORITY = 10
+PLACEHOLDER_TITLES = ("[private video]", "[deleted video]")
+
+
+def effective_pacing(conn: sqlite3.Connection, config: Config) -> Pacing:
+    raw = get_meta(conn, "pacing_overrides")
+    if not raw:
+        return config.pacing
+    overrides = normalize_pacing(json.loads(raw))
+    return Pacing.model_validate({**config.pacing.model_dump(), **overrides})
 
 
 def policy_for(source: sqlite3.Row) -> SourcePolicy:
@@ -26,10 +38,26 @@ def public_media(conn: sqlite3.Connection, video_id: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def is_placeholder_title(title: Any, video_id: str) -> bool:
+    if not isinstance(title, str):
+        return True
+    cleaned = title.strip()
+    return not cleaned or cleaned == video_id or cleaned.lower() in PLACEHOLDER_TITLES
+
+
 def upsert_video(conn: sqlite3.Connection, info: dict[str, Any]) -> None:
     video_id = info["id"]
-    row = conn.execute("SELECT meta_json FROM videos WHERE video_id=?", (video_id,)).fetchone()
+    row = conn.execute("SELECT * FROM videos WHERE video_id=?", (video_id,)).fetchone()
     metadata = json.loads((row["meta_json"] if row else None) or "{}")
+    if row and info.get("_flat_listing"):
+        # Keep the probe values in both the columns and the policy evaluation JSON.
+        info = info.copy()
+        for key in ("title", "description", "duration", "thumbnail", "live_status", "availability", "release_timestamp"):
+            column = {"duration": "duration_s", "thumbnail": "thumbnail_url"}.get(key, key)
+            if key == "title" and is_placeholder_title(row[key], video_id):
+                continue
+            if row[column] not in (None, ""):
+                info.pop(key, None)
     exact = parse_date(info.get("timestamp"))
     published = exact or parse_date(info.get("upload_date"))
     quality = 1 if info.get("_flat_listing") else (3 if exact else 2)
@@ -122,7 +150,9 @@ def expire_deadlines(conn: sqlite3.Connection, now: str) -> list[dict[str, Any]]
     ]
 
 
-def claim_video(conn: sqlite3.Connection, now: str, *, min_priority: int = 0) -> tuple[sqlite3.Row, int] | None:
+def claim_video(conn: sqlite3.Connection, now: str, *, min_priority: int = 0, allow_history: bool = True) -> tuple[sqlite3.Row, int] | None:
+    if not allow_history:
+        min_priority = max(min_priority, HISTORY_PRIORITY + 1)
     expire_deadlines(conn, now)
     selected = conn.execute(
         """SELECT v.video_id, s.id AS source_id FROM videos v
@@ -186,5 +216,12 @@ def prune_attempts(conn: sqlite3.Connection, now: datetime) -> None:
     )
 
 
-def utc_day() -> str:
-    return stamp(datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0))
+def download_counts(conn: sqlite3.Connection, now: datetime) -> dict[str, int]:
+    row = conn.execute(
+        """SELECT count(*) AS total, coalesce(sum(is_backfill), 0) AS backfill
+           FROM attempts WHERE kind='download' AND started_at>=?
+           AND (outcome IN ('ok','running','error','deferred')
+                OR (outcome='skipped' AND phase_reached IS NOT NULL))""",
+        (stamp(now, seconds=-86400),),
+    ).fetchone()
+    return dict(row)

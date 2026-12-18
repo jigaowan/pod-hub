@@ -25,7 +25,11 @@
 </div>
 {% endmacro %}
 
-{% if validated in ['ok', 'failed'] %}
+{% if validated == 'rate_limited' %}
+<section class="panel alert-panel" role="status">
+  <strong>Cookie validation was rate-limited. Cookie status is unchanged. Try again later.</strong>
+</section>
+{% elif validated in ['ok', 'failed'] %}
 <section class="panel {{ 'good-panel' if validated == 'ok' else 'alert-panel' }}" role="status">
   <strong>{{ 'Cookie validated.' if validated == 'ok' else 'Cookie validation failed. See Recent attempts on the Overview.' }}</strong>
 </section>

@@ -2,20 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import shutil
 import sqlite3
+from datetime import datetime
 from collections.abc import Coroutine
-from time import monotonic
 from typing import Any
 
 from podhub.core.attempts import interrupt_attempt
-from podhub.core.discovery import NETWORK_GATES, due_source
+from podhub.core.discovery import due_source
 from podhub.core.notifications import Transition
 from podhub.core.retention import reconcile, sweep
 from podhub.core.services import Services, doctor_interval
 from podhub.db.connection import get_meta, set_meta
-from podhub.db.repositories import claim_video, expire_deadlines, prune_attempts, recover, start_attempt, utc_day
+from podhub.db.repositories import (
+    HISTORY_PRIORITY, claim_video, download_counts, effective_pacing, expire_deadlines, prune_attempts, recover, start_attempt,
+)
 from podhub.domain.enums import Category, Confidence, Scope
 from podhub.domain.models import stamp, utc_now
 from podhub.errors.taxonomy import Classification
@@ -30,9 +31,6 @@ class Scheduler:
         self.services = services
         self.tasks: dict[str, set[asyncio.Task[None]]] = {}
         self.active_downloads: dict[asyncio.Task[None], tuple[str, int]] = {}
-        self.launch_after = 0.0
-        self.backfill_after = 0.0
-        self.pacing_rev = ""
 
     def recover(self) -> None:
         services = self.services
@@ -89,7 +87,7 @@ class Scheduler:
                 if claim is not None:
                     vid, attempt = claim
                     try:
-                        self.services.downloader.return_claim(vid, attempt, f"Download task failed: {error}")
+                        self.services.downloader.return_claim(vid, attempt, f"Download task failed: {error}", started=True)
                     except Exception:
                         log.exception("Failed to release orphaned claim for %s", vid)
 
@@ -143,6 +141,7 @@ class Scheduler:
             self.cancel_downloads()
         if paused or local_blocked:
             return
+        services.downloader.link_ready()
         free = services.disk_space()
         if min(free.values()) < config.disk.min_free_gb * 1024**3:
             failure = Classification(Category.LOCAL_RESOURCE, Scope.LOCAL, Confidence.HIGH, True,
@@ -153,39 +152,28 @@ class Scheduler:
             if event:
                 await services.notifier.send([event])
             return
-        services.downloader.link_ready()
-        pacing = services.effective_pacing()
+        self.dispatch_discovery(now)
+        await self.dispatch_download(now)
+
+    async def dispatch_download(self, now: datetime) -> None:
+        services = self.services
         with services.db.transaction() as conn:
-            if get_meta(conn, "global_paused") == "1" or not services.breakers.allowed(conn, NETWORK_GATES):
+            if get_meta(conn, "global_paused") == "1" or not services.breakers.allowed(conn, ("local", "global")):
                 return
+            pacing = effective_pacing(conn, services.config)
             expired = expire_deadlines(conn, stamp(now))
-            pacing_rev = get_meta(conn, "pacing_rev")
-            if pacing_rev != self.pacing_rev:
-                self.pacing_rev = pacing_rev
-                self.launch_after = 0.0
-                self.backfill_after = 0.0
-            # Give the half-open attempt to the download queue first.
-            if (len(self.tasks.get("download", ())) < pacing.max_concurrent_downloads
-                    and monotonic() >= self.launch_after and self.below_cap(conn, pacing.daily_download_cap)):
-                allow_history = (
-                    monotonic() >= self.backfill_after
-                    and self.below_backfill_cap(conn, pacing.backfill_daily_cap)
-                )
-                claimed = claim_video(conn, stamp(now), min_priority=0 if allow_history else 20)
+            attempt = None
+            if (not self.tasks.get("download")
+                    and (not pacing.min_download_gap_s or stamp(now) >= get_meta(conn, "download_after"))
+                    and (not pacing.daily_download_cap or download_counts(conn, now)["total"] < pacing.daily_download_cap)):
+                allow_history = not pacing.backfill_daily_cap or stamp(now) >= get_meta(conn, "history_after")
+                claimed = claim_video(conn, stamp(now), allow_history=allow_history)
                 if claimed:
                     video, sid = claimed
-                    is_backfill = video["priority"] <= 10
                     cookie = conn.execute("SELECT cookie_profile_id FROM sources WHERE id=?", (sid,)).fetchone()[0]
-                    attempt = start_attempt(conn, "download", sid, video["video_id"], cookie, is_backfill=is_backfill)
-                    services.breakers.reserve(conn, NETWORK_GATES, attempt)
-                    now_mono = monotonic()
-                    self.launch_after = now_mono + pacing.min_launch_gap_s + random.uniform(0, pacing.launch_jitter_s)
-                    if is_backfill:
-                        self.backfill_after = now_mono + pacing.backfill_min_gap_s + random.uniform(0, pacing.backfill_jitter_s)
-                else:
-                    attempt = None
-            else:
-                attempt = None
+                    attempt = start_attempt(conn, "download", sid, video["video_id"], cookie,
+                                            is_backfill=video["priority"] <= HISTORY_PRIORITY)
+                    services.breakers.reserve(conn, ("global",), attempt)
         if attempt:
             self.spawn("download", services.downloader.execute(video, sid, attempt), download_claim=(video["video_id"], attempt))
         if expired:
@@ -194,14 +182,18 @@ class Scheduler:
                            subject=row["title"], detail=row["source_title"])
                 for row in expired
             ])
+
+    def dispatch_discovery(self, now: datetime) -> None:
+        services = self.services
         if self.tasks.get("discovery"):
             return
         with services.db.transaction() as conn:
-            if get_meta(conn, "global_paused") == "1":
+            if (get_meta(conn, "global_paused") == "1" or not services.breakers.allowed(conn, ("local",))
+                    or stamp(now) < get_meta(conn, "discovery_after")):
                 return
             for source in due_source(conn, now):
                 cookie = source["cookie_profile_id"]
-                gates = (*NETWORK_GATES, f"cookie:{cookie}") if cookie is not None else NETWORK_GATES
+                gates = (f"cookie:{cookie}",) if cookie is not None else ()
                 if services.breakers.allowed(conn, gates):
                     discovery_attempt = start_attempt(conn, "discovery", source["id"], cookie_id=cookie)
                     services.breakers.reserve(conn, gates, discovery_attempt)
@@ -222,26 +214,6 @@ class Scheduler:
                 task.cancel()
                 cancelled = True
         return cancelled
-
-    def below_cap(self, conn: sqlite3.Connection, limit: int) -> bool:
-        if not limit:
-            return True
-        count = conn.execute(
-            "SELECT count(*) FROM attempts WHERE kind='download' AND outcome IN ('ok','running','error','deferred') AND started_at>=?",
-            (utc_day(),),
-        ).fetchone()[0]
-        return count < limit
-
-    def below_backfill_cap(self, conn: sqlite3.Connection, limit: int) -> bool:
-        if not limit:
-            return True
-        count = conn.execute(
-            """SELECT count(*) FROM attempts
-               WHERE kind='download' AND is_backfill=1
-                 AND outcome IN ('ok','running','error','deferred') AND started_at>=?""",
-            (utc_day(),),
-        ).fetchone()[0]
-        return count < limit
 
     async def discover(self, source: sqlite3.Row, attempt: int) -> None:
         try:

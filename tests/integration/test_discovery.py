@@ -9,6 +9,7 @@ from podhub.db.repositories import start_attempt
 from podhub.domain.enums import SourceKind
 from podhub.domain.models import SourceIdentity, stamp
 from podhub.domain.policy import SourcePolicy
+from podhub.errors.taxonomy import classify
 from podhub.ytdlp.rss import AtomResult, fetch_atom
 from podhub.ytdlp.runner import RunResult
 
@@ -275,7 +276,7 @@ async def test_stale_inflight_history_scan_cannot_overwrite_restart(services, mo
 
 
 @pytest.mark.parametrize("error, scope", [
-    ({"http_status": 429}, "global"), ({"exc_class": "ToolchainError"}, "local"),
+    ({"http_status": 429}, "source"), ({"exc_class": "ToolchainError"}, "local"),
     ({"exc_class": "TimeoutError"}, "video"),
 ])
 @pytest.mark.parametrize("initial", [0, 2])
@@ -297,8 +298,10 @@ async def test_scan_failure_scope(services, error, scope, initial):
         attempt = start_attempt(conn, "discovery", sid)
         conn.execute("UPDATE sources SET consecutive_failures=?", (initial,))
     await services.discovery.sync(services.source(sid), attempt)
-    assert services.source(sid)["consecutive_failures"] == initial + (scope == "video")
-    if scope == "video":
+    if scope == "source":
+        assert services.source(sid)["next_check_at"] > stamp(seconds=7100)
+    assert services.source(sid)["consecutive_failures"] == initial + (scope in ("video", "source"))
+    if scope in ("video", "source"):
         assert [(e.key, e.state, e.subject) for e in events] == (
             [] if initial else [(f"source:{sid}", "failed", "Playlist")]
         )
@@ -306,7 +309,7 @@ async def test_scan_failure_scope(services, error, scope, initial):
         assert [(e.key, e.state) for e in events] == [(scope, "open")]
     with services.db.connect() as conn:
         assert conn.execute("SELECT scope FROM attempts WHERE id=?", (attempt,)).fetchone()[0] == scope
-    assert services.dispatch_status()["effective_state"] == ("running" if scope == "video" else "blocked")
+    assert services.dispatch_status()["effective_state"] == ("running" if scope in ("video", "source") else "blocked")
 
 
 @pytest.mark.parametrize("mode", ["resolve", "list", "probe"])
@@ -343,3 +346,196 @@ async def test_silent_cookie_invalidation(services, mode):
     assert services.dispatch_status()["effective_state"] == "running"
     with services.db.connect() as conn:
         assert conn.execute("SELECT category FROM attempts ORDER BY id DESC").fetchone()[0] == "cookie_invalid"
+
+
+async def test_discovery_wakes_soft_unavailable_when_placeholder_becomes_public(services):
+    url = "https://www.youtube.com/playlist?list=PLprivate"
+    sid = await services.add_source(SourceIdentity("playlist", "PLprivate", "PL", url), url, SourcePolicy(fetch_history=True))
+    with services.db.transaction() as conn:
+        source = services.source(sid)
+        list_entries(conn, services.config, source, [
+            {"id": VIDEO, "title": "", "sort_key": 1},
+            {"id": OTHER, "title": "Geo blocked episode", "sort_key": 2},
+            {"id": THIRD, "title": "", "sort_key": 3},
+        ])
+        later = stamp(seconds=7 * 86400)
+        for vid in (VIDEO, OTHER, THIRD):
+            conn.execute(
+                """UPDATE videos SET state='unavailable',last_category='soft_unavailable',
+                   last_error='Private video',next_attempt_at=?,category_attempts_json='{\"soft_unavailable\":2}'
+                   WHERE video_id=?""",
+                (later, vid),
+            )
+        conn.execute("UPDATE source_entries SET state='filtered' WHERE source_id=? AND video_id=?", (sid, THIRD))
+        # Still placeholder -> stays unavailable.
+        list_entries(conn, services.config, source, [
+            {"id": VIDEO, "title": "[Private video]", "sort_key": 1},
+            {"id": OTHER, "title": "Geo blocked episode", "sort_key": 2},
+            {"id": THIRD, "title": "Filtered public episode", "sort_key": 3},
+        ])
+        assert dict(conn.execute("SELECT video_id,state FROM videos")) == {
+            VIDEO: "unavailable", OTHER: "unavailable", THIRD: "unavailable",
+        }
+        # Placeholder turns into real title -> wakes wanted VIDEO, skips filtered THIRD and real-title OTHER.
+        list_entries(conn, services.config, source, [
+            {"id": VIDEO, "title": "Episode 36", "sort_key": 1},
+            {"id": OTHER, "title": "Geo blocked episode", "sort_key": 2},
+        ])
+        row = conn.execute("SELECT state,next_attempt_at,last_category,category_attempts_json FROM videos WHERE video_id=?", (VIDEO,)).fetchone()
+        assert row[:] == ("pending", None, None, "{}")
+        assert conn.execute("SELECT state FROM videos WHERE video_id=?", (OTHER,)).fetchone()[0] == "unavailable"
+        assert conn.execute("SELECT state FROM videos WHERE video_id=?", (THIRD,)).fetchone()[0] == "unavailable"
+
+
+async def sync_source(services, sid):
+    with services.db.transaction() as conn:
+        attempt = start_attempt(conn, "discovery", sid)
+    await services.discovery.sync(services.source(sid), attempt)
+
+
+@pytest.mark.parametrize("status,body,expected_status", [
+    (200, "<html>Confirm you are not a bot</html>", None),
+    (200, "<html>Interstitial</html>", None),
+    (403, "<html>CAPTCHA</html>", None),
+    (429, "<html>Too many requests</html>", 429),
+])
+async def test_atom_challenge_stops_all_fallbacks(services, monkeypatch, status, body, expected_status):
+    url = f"https://www.youtube.com/channel/{CHANNEL}"
+    sid = await services.add_source(SourceIdentity("channel", CHANNEL, "Test", url), url, SourcePolicy())
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE sources SET last_ok_at=?", (stamp(),))
+    requests = []
+
+    async def challenge(client, url, **kwargs):
+        requests.append(url)
+        return httpx.Response(status, text=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", challenge)
+    await sync_source(services, sid)
+    assert len(requests) == 1 and not services.runner.calls
+    with services.db.connect() as conn:
+        assert tuple(conn.execute("SELECT category,scope,http_status FROM attempts").fetchone()) == (
+            "rate_limit_or_bot", "source", expected_status,
+        )
+
+
+@pytest.mark.parametrize("status", [404, 502])
+async def test_atom_html_errors_preserve_fallbacks(services, monkeypatch, status):
+    url = f"https://www.youtube.com/channel/{CHANNEL}"
+    sid = await services.add_source(SourceIdentity("channel", CHANNEL, "Test", url), url, SourcePolicy())
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE sources SET last_ok_at=?", (stamp(),))
+    requests = []
+    services.runner.entries = [{"id": OTHER, "title": "Flat result"}]
+
+    async def get(client, url, *, params, **kwargs):
+        requests.append(params)
+        request = httpx.Request("GET", url, params=params)
+        if status == 404 and "channel_id" in params:
+            feed = (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">'
+                    f'<entry><yt:videoId>{VIDEO}</yt:videoId><title>Channel result</title></entry></feed>')
+            return httpx.Response(200, text=feed, request=request)
+        return httpx.Response(status, headers={"content-type": "text/html"}, text="<html>Error</html>", request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    await sync_source(services, sid)
+    assert requests == [{"playlist_id": f"UULF{CHANNEL[2:]}"}, {"channel_id": CHANNEL}]
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT outcome,category FROM attempts").fetchone()[:] == ("ok", None)
+        assert conn.execute("SELECT video_id FROM source_entries").fetchone()[0] == (VIDEO if status == 404 else OTHER)
+    if status == 404:
+        assert not services.runner.calls
+    else:
+        assert [(mode, args["limit"]) for mode, args in services.runner.calls] == [("list", 30)]
+
+
+@pytest.mark.parametrize("cooldown", [True, False])
+async def test_due_head_preserves_history_and_resumes(services, cooldown):
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Test", url), url,
+                                    SourcePolicy(fetch_history=True, max_scan_items=100))
+    saved = {"last_deep": stamp(seconds=-8 * 86400), "history_gen": "4", "history_scan": "1", "history_cursor": "101"}
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE sources SET last_ok_at=?", (stamp(),))
+        for key, value in saved.items():
+            set_meta(conn, f"{key}:{sid}", value)
+        if cooldown:
+            set_meta(conn, f"last_head_check:{sid}", stamp())
+            services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+    services.runner.entries = [{"id": VIDEO, "title": "Fresh"}]
+    await sync_source(services, sid)
+    request = services.runner.calls[-1][1]
+    assert (request["start"], request["limit"]) == (1, 30)
+    with services.db.connect() as conn:
+        assert all(get_meta(conn, f"{key}:{sid}") == value for key, value in saved.items())
+        assert get_meta(conn, f"last_head_check:{sid}") == services.source(sid)["last_ok_at"]
+        assert conn.execute("SELECT priority FROM videos").fetchone()[0] == 50
+    if not cooldown:
+        assert stamp(seconds=295) < services.source(sid)["next_check_at"] <= stamp(seconds=300)
+        # Simulate the next tick with an interval shorter than the continuation delay.
+        with services.db.transaction() as conn:
+            conn.execute("UPDATE sources SET check_interval_s=60")
+            set_meta(conn, f"last_head_check:{sid}", stamp(seconds=-300))
+        await sync_source(services, sid)
+        assert services.runner.calls[-1][1]["start"] == 101
+
+
+@pytest.mark.parametrize("override", [True, False])
+async def test_cooldown_onboarding_continuation(services, override):
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Test", url), url,
+                                    SourcePolicy(fetch_history=True, max_scan_items=100))
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+        attempt = start_attempt(conn, "discovery", sid)
+    source = services.source(sid)
+    manual = stamp(seconds=77)
+    if override:
+        with services.db.transaction() as conn:
+            conn.execute("UPDATE sources SET next_check_at=?", (manual,))
+    services.runner.entries = [{"id": f"{i:011}", "title": "Old"} for i in range(30)]
+    await services.discovery.sync(source, attempt)
+    assert services.runner.calls[-1][1]["limit"] == 30
+    with services.db.connect() as conn:
+        assert get_meta(conn, f"history_cursor:{sid}") == "31"
+        assert get_meta(conn, f"history_scan:{sid}") == "1"
+        assert not get_meta(conn, f"last_deep:{sid}")
+    due = services.source(sid)["next_check_at"]
+    if override:
+        assert due == manual
+    else:
+        assert stamp(seconds=295) < due <= stamp(seconds=300)
+
+
+async def test_preview_ignores_download_breaker(services):
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+    await services.preview("@example", SourceKind.CHANNEL)
+
+    async def limited(*args, **kwargs):
+        return RunResult(error={"msg": "not a bot"})
+
+    services.runner.run = limited
+    with pytest.raises(SourceError):
+        await services.preview("@example", SourceKind.CHANNEL)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT scope FROM attempts ORDER BY id DESC").fetchone()[0] == "request"
+        assert not services.breakers.allowed(conn, ("global",))
+
+
+async def test_replaced_cookie_discards_listing(services):
+    cid = services.save_cookie("Login", COOKIES)
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Test", url), url,
+                                    SourcePolicy(fetch_history=True), cookie_id=cid)
+
+    async def replace_cookie(mode, on_entry, **kwargs):
+        on_entry({"id": VIDEO, "title": "Old session"})
+        services.save_cookie("Replacement", COOKIES, cookie_id=cid)
+        return RunResult()
+
+    services.runner.run = replace_cookie
+    await sync_source(services, sid)
+    assert services.source(sid)["last_ok_at"] is None
+    with services.db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM source_entries").fetchone()

@@ -519,11 +519,7 @@ async def videos_action(request: Request) -> Response:
         action = text(form, "action")
         if action == "pacing":
             s.update_pacing({
-                "max_concurrent_downloads": number(form, "max_concurrent_downloads"),
-                "min_launch_gap_s": decimal(form, "min_launch_gap_s"),
-                "launch_jitter_s": decimal(form, "launch_jitter_s"),
-                "backfill_min_gap_s": decimal(form, "backfill_min_gap_s"),
-                "backfill_jitter_s": decimal(form, "backfill_jitter_s"),
+                "min_download_gap_s": decimal(form, "min_download_gap_s"),
                 "backfill_daily_cap": number(form, "backfill_daily_cap"),
                 "daily_download_cap": number(form, "daily_download_cap"),
             })
@@ -626,8 +622,8 @@ async def cookies_action(request: Request) -> Response:
         elif action == "delete" and profile:
             s.delete_cookie(profile)
         elif action == "validate" and profile:
-            valid = await s.validate_cookie(profile, text(form, "video"))
-            return redirect(f"/admin/cookies?validated={'ok' if valid else 'failed'}")
+            result = await s.cookie_validation_result(profile, text(form, "video"))
+            return redirect(f"/admin/cookies?validated={result}")
         else:
             raise ValueError("invalid cookie action")
     return redirect("/admin/cookies")

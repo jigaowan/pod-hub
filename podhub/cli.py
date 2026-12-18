@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -92,11 +93,22 @@ async def execute(args: argparse.Namespace, services: Services) -> int:
     return 0
 
 
+def configure_logging() -> None:
+    logger = logging.getLogger("podhub")
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s [%(name)s] %(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         config = load_config(args.config)
         if args.command == "serve":
+            configure_logging()
             uvicorn.run(create_app(config), host=config.web.listen_host, port=config.web.listen_port,
                         access_log=False)
             return 0

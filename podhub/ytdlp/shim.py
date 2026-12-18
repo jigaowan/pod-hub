@@ -460,6 +460,7 @@ def run(request: dict[str, Any]) -> int:
         fetch = request["mode"] == "fetch"
         listing = request["mode"] in ("list", "resolve")
         params: dict[str, Any] = {
+            "sleep_interval_requests": 1.0,
             "logger": logger, "quiet": True, "no_warnings": False, "noprogress": True,
             "ignoreconfig": True, "socket_timeout": 30, "extractor_retries": 1,
             "fragment_retries": 5, "retries": 0, "skip_unavailable_fragments": False,

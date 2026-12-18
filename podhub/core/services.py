@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,14 +19,16 @@ import httpx
 
 from podhub.config import Config, Notify, Pacing
 from podhub.core.attempts import finish_attempt, interrupt_attempt
-from podhub.core.discovery import Discovery, NETWORK_GATES, Preview, SourceError, cookie_for
+from podhub.core.discovery import Discovery, Preview, SourceError, cookie_for
 from podhub.core.downloader import Downloader
 from podhub.core.notifications import Notifier
 from podhub.core.retention import purge_unlinked
 from podhub.db.connection import Database, get_meta, set_meta
-from podhub.db.repositories import activate_video, policy_for, start_attempt, upsert_video, utc_day
+from podhub.db.repositories import (
+    HISTORY_PRIORITY, activate_video, download_counts, effective_pacing, policy_for, start_attempt, upsert_video,
+)
 from podhub.domain.enums import Category, Confidence, Scope, SourceKind
-from podhub.domain.models import SourceIdentity, stamp
+from podhub.domain.models import SourceIdentity, stamp, utc_now
 from podhub.domain.policy import SourcePolicy
 from podhub.errors.breaker import Breakers
 from podhub.errors.taxonomy import Classification, classify, has_cookie_invalidation
@@ -68,7 +71,9 @@ def doctor_interval(local_blocked: bool) -> int:
     return 300 if local_blocked else 3600
 
 
+SYSTEM_BREAKERS = ("global", "local")
 EXTRACTION_WARNINGS = (
+    "http error 429", "too many requests", "not a bot", "not a robot", "captcha challenge", "rate-limited",
     "n challenge solving failed", "signature solving failed", "nsig extraction failed",
     "signature extraction failed", "some formats may be missing", "po token",
     "no supported javascript runtime", "unable to extract",
@@ -287,7 +292,7 @@ class Services:
                     (state, reason, rev, source_id, row["video_id"]),
                 )
                 if state == "wanted":
-                    activate_video(conn, self.config, row["video_id"], 10, allow_auth_recovery=active_cookie)
+                    activate_video(conn, self.config, row["video_id"], HISTORY_PRIORITY, allow_auth_recovery=active_cookie)
             if policy.fetch_history and not previous.fetch_history and source["kind"] != "manual":
                 next_gen = str(int(get_meta(conn, f"history_gen:{source_id}") or "0") + 1)
                 set_meta(conn, f"history_gen:{source_id}", next_gen)
@@ -339,10 +344,11 @@ class Services:
                 if folder.is_dir():
                     shutil.rmtree(folder)
             conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
-            conn.execute("DELETE FROM meta WHERE key IN (?,?,?,?,?,?,?)",
+            conn.execute("DELETE FROM meta WHERE key IN (?,?,?,?,?,?,?,?,?)",
                          (f"last_deep:{source_id}", f"history_gen:{source_id}", f"history_scan:{source_id}",
                           f"history_cursor:{source_id}", f"force_deep:{source_id}",
-                          f"backfill_cursor:{source_id}", f"atom_variant:{source_id}"))
+                          f"backfill_cursor:{source_id}", f"atom_variant:{source_id}",
+                          f"last_head_check:{source_id}", f"resume_history:{source_id}"))
             purge_unlinked(conn, self.config)
 
     def want(self, conn: sqlite3.Connection, sid: int, vid: str, priority: int, *, manual: bool = False) -> None:
@@ -433,10 +439,14 @@ class Services:
             reason = get_meta(conn, "global_pause_reason")
             rows = conn.execute(
                 """SELECT key,state,reason_category,reason_message,open_until,context_json FROM circuit_breakers
-                   WHERE key IN (?,?) AND state!='closed' ORDER BY key""", NETWORK_GATES,
+                   WHERE key IN (?,?) AND state!='closed' ORDER BY key""", SYSTEM_BREAKERS,
             ).fetchall()
             blocked = {row["key"] for row in rows if self.breakers.blocks_dispatch(row)}
             gates = [{key: row[key] for key in row.keys() if key != "context_json"} for row in rows]
+            deadlines = {
+                f"next_{lane}_at": get_meta(conn, f"{lane}_after") or None
+                for lane in ("download", "history", "discovery")
+            }
             last = get_meta(conn, "last_doctor_tick")
             interval = doctor_interval("local" in blocked)
             warnings = []
@@ -456,15 +466,19 @@ class Services:
             if gate["key"] == "local":
                 blockers.append("local health")
             elif gate["state"] == "half_open":
-                blockers.append("global probe")
+                blockers.append("download probe")
             elif gate["state"] == "manual_hold":
-                blockers.append("global manual hold")
+                blockers.append("download manual hold")
             else:
-                blockers.append("global cooldown")
+                blockers.append("download cooldown")
+        summary = "Blocked by " + " and ".join(blockers) if blocked else ""
+        if blocked == {"global"}:
+            summary += ". Source refresh stays active."
         return {
-            "summary": (reason or "Paused by administrator") if paused else (
-                "Blocked by " + " and ".join(blockers) if blocked else ""
-            ),
+            **deadlines,
+            "download_blocked": paused or bool(blocked),
+            "source_refresh_active": not paused and "local" not in blocked,
+            "summary": (reason or "Paused by administrator") if paused else summary,
             "effective_state": "paused" if paused else "blocked" if blocked else "running",
             "paused": paused, "pause_reason": reason, "blocking_breakers": gates,
             "next_doctor_check_at": stamp(datetime.fromisoformat(last), seconds=interval) if last else None,
@@ -479,7 +493,7 @@ class Services:
             ids = [r[0] for r in conn.execute("SELECT id FROM cookie_profiles")]
         return [
             rows.get(key, {"key": key, "state": "closed"})
-            for key in (*NETWORK_GATES, *(f"cookie:{i}" for i in ids))
+            for key in (*SYSTEM_BREAKERS, *(f"cookie:{i}" for i in ids))
         ]
 
     def retry(self, *, video_id: str | None = None, category: str | None = None) -> int:
@@ -599,16 +613,19 @@ class Services:
             activate_video(conn, self.config, row["video_id"], 50, retry=True)
 
     async def validate_cookie(self, cookie_id: int, value: str = "") -> bool:
+        return await self.cookie_validation_result(cookie_id, value) == "ok"
+
+    async def cookie_validation_result(self, cookie_id: int, value: str = "") -> str:
         vid = parse_video(value) if value.strip() else DEFAULT_COOKIE_TEST_VIDEO
         with self.db.transaction() as conn:
             cookie = cookie_for(conn, cookie_id)
             if cookie is None:
                 raise NotFound("cookie profile does not exist")
             self.breakers.refresh(conn)
-            if not self.breakers.allowed(conn, NETWORK_GATES):
+            if not self.breakers.allowed(conn, ("local",)):
                 raise SourceError("validation is blocked by an open circuit breaker")
             attempt = start_attempt(conn, "cookie_check", cookie_id=cookie_id)
-            self.breakers.reserve(conn, NETWORK_GATES, attempt)
+            self.breakers.reserve(conn, ("local",), attempt)
         run = RunResult()
         try:
             with TemporaryDirectory(dir=self.config.paths.state_dir / "tmp") as work:
@@ -628,11 +645,14 @@ class Services:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
         valid = not run.error and not has_cookie_invalidation(run)
         classification = None if valid else classify(run, used_cookie=True, minimum=self.config.toolchain.min_ytdlp_version)
+        limited = classification is not None and classification.category == Category.RATE_LIMIT_OR_BOT
+        if limited and classification:
+            classification = replace(classification, scope=Scope.REQUEST)
         with self.db.transaction() as conn:
             current = cookie_for(conn, cookie_id)
             if not current or current["updated_at"] != cookie["updated_at"]:
                 interrupt_attempt(conn, self.breakers, attempt, "Cookie profile changed")
-                return False
+                return "failed"
             _, events = finish_attempt(conn, self.breakers, attempt, run, "ok" if valid else "error",
                                        classification, cookie_id,
                                        cookie_updated_at=cookie["updated_at"])
@@ -642,38 +662,29 @@ class Services:
                     events.append(event)
                 conn.execute("UPDATE sources SET next_check_at=? WHERE cookie_profile_id=?", (stamp(), cookie_id))
                 self._reactivate_auth_videos(conn, cookie_id)
-            else:
+            elif not limited:
                 conn.execute(
                     """UPDATE cookie_profiles SET status=CASE WHEN status='expired' THEN status ELSE 'suspect' END,
                        last_fail_at=?,updated_at=? WHERE id=?""", (stamp(), stamp(), cookie_id),
                 )
         await self.notifier.send(events)
-        return valid
+        return "rate_limited" if limited else "ok" if valid else "failed"
 
     def effective_pacing(self) -> Pacing:
         with self.db.connect() as conn:
-            raw = get_meta(conn, "pacing_overrides")
-        if not raw:
-            return self.config.pacing
-        overrides = json.loads(raw)
-        return Pacing.model_validate({**self.config.pacing.model_dump(), **overrides})
+            return effective_pacing(conn, self.config)
 
     def update_pacing(self, values: dict[str, Any]) -> Pacing:
-        allowed = {
-            "max_concurrent_downloads", "min_launch_gap_s", "launch_jitter_s",
-            "backfill_min_gap_s", "backfill_jitter_s", "backfill_daily_cap", "daily_download_cap",
-        }
+        allowed = {"min_download_gap_s", "backfill_daily_cap", "daily_download_cap"}
         patch = {k: v for k, v in values.items() if k in allowed}
         validated = Pacing.model_validate({**self.effective_pacing().model_dump(), **patch})
         with self.db.transaction() as conn:
             set_meta(conn, "pacing_overrides", json.dumps({k: getattr(validated, k) for k in allowed}))
-            set_meta(conn, "pacing_rev", str(int(get_meta(conn, "pacing_rev") or "0") + 1))
         return validated
 
     def reset_pacing(self) -> Pacing:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM meta WHERE key='pacing_overrides'")
-            set_meta(conn, "pacing_rev", str(int(get_meta(conn, "pacing_rev") or "0") + 1))
         return self.config.pacing
 
     def _notify_settings(self, conn: sqlite3.Connection) -> Notify:
@@ -735,20 +746,8 @@ class Services:
         return data
 
     def pacing_stats(self) -> dict[str, int]:
-        day = utc_day()
         with self.db.connect() as conn:
-            total = conn.execute(
-                """SELECT count(*) FROM attempts
-                   WHERE kind='download' AND outcome IN ('ok','running','error','deferred') AND started_at>=?""",
-                (day,),
-            ).fetchone()[0]
-            backfill = conn.execute(
-                """SELECT count(*) FROM attempts
-                   WHERE kind='download' AND is_backfill=1
-                     AND outcome IN ('ok','running','error','deferred') AND started_at>=?""",
-                (day,),
-            ).fetchone()[0]
-        return {"today_total": total, "today_backfill": backfill}
+            return download_counts(conn, utc_now())
 
     def disk_space(self) -> dict[str, int]:
         p = self.config.paths

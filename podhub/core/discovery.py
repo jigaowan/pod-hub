@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import sqlite3
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,20 +19,22 @@ from podhub.config import Config
 from podhub.core.attempts import finish_attempt, interrupt_attempt
 from podhub.core.notifications import Notifier, Transition
 from podhub.db.connection import Database, get_meta, set_meta
-from podhub.db.repositories import activate_video, policy_for, start_attempt, upsert_video
-from podhub.domain.enums import Scope, SourceKind
+from podhub.db.repositories import (
+    HISTORY_PRIORITY, activate_video, is_placeholder_title, policy_for, start_attempt, upsert_video,
+)
+from podhub.domain.enums import Category, Scope, SourceKind
 from podhub.domain.models import SourceIdentity, parse_date, stamp, utc_now
 from podhub.domain.policy import SourcePolicy
 from podhub.errors.breaker import Breakers
 from podhub.errors.taxonomy import Classification, classify, has_cookie_invalidation
 from podhub.storage.cookies import copy_cookie
 from podhub.storage.paths import VIDEO_ID, YOUTUBE_HOSTS
-from podhub.ytdlp.rss import AtomResult, fetch_atom
+from podhub.ytdlp.rss import AtomRateLimitError, AtomResult, fetch_atom
 from podhub.ytdlp.runner import RunResult, Runner, redact
 from podhub.ytdlp.shim import CHANNEL_ID, PLAYLIST_ID, version_parts
 
 log = logging.getLogger(__name__)
-NETWORK_GATES = ("global", "local")
+RESTRICTED_AVAILABILITIES = ("private", "needs_auth", "subscriber_only", "premium_only")
 
 
 class SourceError(ValueError):
@@ -109,7 +112,15 @@ def list_entries(
         if not isinstance(vid, str) or not VIDEO_ID.fullmatch(vid) or vid in seen:
             continue
         seen.add(vid)
-        upsert_video(conn, item)
+        has_status_fields = "title" in item or "availability" in item
+        now_placeholder = (
+            is_placeholder_title(item.get("title"), vid)
+            or item.get("availability") in RESTRICTED_AVAILABILITIES
+        )
+        previous = conn.execute(
+            "SELECT title,state,last_category,meta_json FROM videos WHERE video_id=?", (vid,),
+        ).fetchone() if has_status_fields else None
+        upsert_video(conn, {**item, "_flat_placeholder": now_placeholder} if has_status_fields else item)
         existing = conn.execute(
             "SELECT state FROM source_entries WHERE source_id=? AND video_id=?", (source["id"], vid),
         ).fetchone()
@@ -119,6 +130,22 @@ def list_entries(
                     "UPDATE source_entries SET sort_key=? WHERE source_id=? AND video_id=?",
                     (item["sort_key"], source["id"], vid),
                 )
+            if (
+                has_status_fields and not now_placeholder and existing["state"] == "wanted"
+                and previous and previous["state"] == "unavailable"
+                and previous["last_category"] == "soft_unavailable"
+            ):
+                prev_meta = json.loads(previous["meta_json"] or "{}")
+                was_placeholder = bool(prev_meta.get("_flat_placeholder")) or is_placeholder_title(previous["title"], vid)
+                if was_placeholder:
+                    now = utc_now()
+                    conn.execute(
+                        """UPDATE videos SET state='pending',next_attempt_at=NULL,give_up_at=?,
+                           attempt_count=0,category_attempts_json='{}',unclassified=0,
+                           last_category=NULL,last_scope=NULL,last_error=NULL,updated_at=?
+                           WHERE video_id=? AND state='unavailable'""",
+                        (stamp(now, seconds=config.retry.give_up_after_days * 86400), stamp(now), vid),
+                    )
             continue
         reason = policy.rejection(item)
         historical = initial or (history_scan and not (latest_known and published and published > latest_known))
@@ -135,7 +162,7 @@ def list_entries(
             (source["id"], vid, state, reason, source["policy_rev"], item.get("sort_key"), stamp(), int(historical)),
         )
         if state == "wanted":
-            activate_video(conn, config, vid, 10 if historical else 50, allow_auth_recovery=has_active_cookie)
+            activate_video(conn, config, vid, HISTORY_PRIORITY if historical else 50, allow_auth_recovery=has_active_cookie)
     return added
 
 
@@ -159,7 +186,7 @@ class Discovery:
 
     async def preview(self, value: str, kind: SourceKind | None, cookie_id: int | None) -> Preview:
         selected_kind, url = normalize_source(value, kind)
-        gates = (*NETWORK_GATES, f"cookie:{cookie_id}") if cookie_id is not None else NETWORK_GATES
+        gates = ("local", f"cookie:{cookie_id}") if cookie_id is not None else ("local",)
         with self.db.transaction() as conn:
             cookie = cookie_for(conn, cookie_id)
             if cookie_id is not None and (not cookie or cookie["status"] not in ("active", "suspect")):
@@ -195,6 +222,8 @@ class Discovery:
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
         failure = self.scan_failure(run, bool(cookie))
+        if failure and failure.category == Category.RATE_LIMIT_OR_BOT:
+            failure = replace(failure, scope=Scope.REQUEST)
         with self.db.transaction() as conn:
             _, events = finish_attempt(
                 conn, self.breakers, attempt, run, "error" if failure else "ok",
@@ -241,6 +270,10 @@ class Discovery:
         history_start = 1
         history_gen = ""
         scan_limit = policy.max_scan_items
+        network_started = False
+        resume_history = False
+        bounded_head = False
+        lightweight_only = False
         cookie_id = source["cookie_profile_id"]
         cookie_updated_at: str | None = None
         try:
@@ -248,19 +281,41 @@ class Discovery:
                 cookie = cookie_for(conn, cookie_id)
                 cookie_updated_at = cookie["updated_at"] if cookie else None
                 known = {row[0] for row in conn.execute("SELECT video_id FROM source_entries WHERE source_id=?", (source["id"],))}
+                breaker = conn.execute("SELECT state FROM circuit_breakers WHERE key='global'").fetchone()
+                lightweight_only = breaker is not None and breaker["state"] != "closed"
+                last_head = get_meta(conn, f"last_head_check:{source['id']}")
+                resume_key = f"resume_history:{source['id']}"
+                resume_at = get_meta(conn, resume_key)
                 last_deep = get_meta(conn, f"last_deep:{source['id']}")
                 history_flag = get_meta(conn, f"history_scan:{source['id']}")
                 history_gen = get_meta(conn, f"history_gen:{source['id']}")
                 if policy.fetch_history and (source["last_ok_at"] is None or history_flag == "1"):
                     history_scan = True
                     history_start = max(1, int(get_meta(conn, f"history_cursor:{source['id']}") or "1"))
-            quick = source["kind"] == "channel" and not cookie and source["last_ok_at"] and not history_scan
+            if source["last_ok_at"]:
+                resume_history = (
+                    # A short check interval can elapse during the five-minute page delay.
+                    # Give a successful intervening head check one guaranteed continuation.
+                    not lightweight_only and history_start > 1 and resume_at != source["last_ok_at"]
+                    and last_head <= stamp(seconds=-source["check_interval_s"])
+                )
+                bounded_head = lightweight_only or resume_history
+                if bounded_head:
+                    history_scan = False
+                    history_start = 1
+            elif lightweight_only:
+                history_start = 1
+            quick = (source["kind"] == "channel" and not cookie and source["last_ok_at"]
+                     and not history_scan and not resume_history)
             rss_fallback = False
-            weekly = bool(last_deep and last_deep <= stamp(seconds=-7 * 86400))
+            weekly = bool(not bounded_head and last_deep and last_deep <= stamp(seconds=-7 * 86400))
             if quick and not weekly:
                 try:
+                    network_started = True
                     atom, atom_kind = await self.atom(source, policy)
-                    entries = atom.entries
+                    entries = atom.entries[:min(30, scan_limit)] if bounded_head else atom.entries
+                except AtomRateLimitError as exc:
+                    run.error = {"msg": f"YouTube Atom rate-limited: {exc}"}
                 except (httpx.HTTPError, ET.ParseError, ImportError) as exc:
                     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
                     if status == 429:
@@ -268,9 +323,14 @@ class Discovery:
                     else:
                         rss_fallback = True
                         run.warnings.append("YouTube Atom failed; using a bounded flat listing")
-                        log.warning("Atom fallback for source %s", source["id"])
+                        detail = (
+                            f"HTTP {status}"
+                            if status is not None
+                            else f"{type(exc).__name__}: {redact(str(exc), (self.config.toolchain.ytdlp_proxy,))}"
+                        )
+                        log.warning("Atom fallback for source %s (%s)", source["id"], detail)
             if atom is None and not run.error:
-                early = bool(source["last_ok_at"] and not weekly and not history_scan and (
+                early = bounded_head or bool(source["last_ok_at"] and not weekly and not history_scan and (
                     source["kind"] == "channel" or policy.playlist_scan_mode == "head_early_stop"
                 ))
                 consecutive = 0
@@ -281,28 +341,40 @@ class Discovery:
                     consecutive = consecutive + 1 if item.get("id") in known else 0
                     return not early or consecutive < policy.early_stop_known
 
-                scan_limit = min(30, policy.max_scan_items) if rss_fallback else policy.max_scan_items
-                list_kwargs: dict[str, Any] = {}
-                if history_scan and history_start > 1:
-                    list_kwargs["start"] = history_start
+                bounded = rss_fallback or lightweight_only or bounded_head
+                if bounded:
+                    scan_limit = min(30, scan_limit)
                 with TemporaryDirectory(dir=self.config.paths.state_dir / "tmp") as work:
                     extras = {"cookiefile": copy_cookie(self.config.paths.state_dir / "cookies", cookie["file_path"], Path(work))} if cookie else {}
                     warnings = run.warnings
+                    network_started = True
                     run = await self.runner.run(
                         "list", url=listing_url(source["kind"], source["external_id"], source["url"]),
-                        limit=scan_limit, on_entry=collect, **list_kwargs, **extras,
+                        start=history_start, limit=scan_limit, on_entry=collect, **extras,
                     )
                     run.warnings[:0] = warnings
                     self.check_version(run)
-                deep = not rss_fallback and not early
+                deep = not bounded and not early
+        except asyncio.CancelledError:
+            if network_started:
+                with self.db.transaction() as conn:
+                    interrupt_attempt(conn, self.breakers, attempt, "Discovery interrupted")
+                    set_meta(conn, "discovery_after", stamp(seconds=15))
+            raise
         except Exception as exc:
             run.error = {"exc_class": type(exc).__name__, "msg": redact(str(exc))}
         failure = self.scan_failure(run, bool(cookie_id))
+        if failure and failure.category == Category.RATE_LIMIT_OR_BOT:
+            failure = replace(failure, scope=Scope.SOURCE)
         source_event = None
         now = utc_now()
         with self.db.transaction() as conn:
             current = conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone()
-            if current and current["enabled"] and current["cookie_profile_id"] == cookie_id:
+            if network_started:
+                set_meta(conn, "discovery_after", stamp(now, seconds=15))
+            c_row = cookie_for(conn, cookie_id)
+            cookie_current = cookie_id is None or (c_row and c_row["updated_at"] == cookie_updated_at)
+            if current and current["enabled"] and current["cookie_profile_id"] == cookie_id and cookie_current:
                 current_policy = policy_for(current)
                 next_check = stamp(now, seconds=current["check_interval_s"] * random.uniform(0.85, 1.15))
                 next_check_overridden = current["next_check_at"] != source["next_check_at"]
@@ -325,14 +397,19 @@ class Discovery:
                     )
                 else:
                     active_cookie = bool(
-                        cookie_id and (c_row := cookie_for(conn, cookie_id))
+                        cookie_id and c_row
                         and c_row["status"] in ("active", "suspect")
                         and self.breakers.allowed(conn, (f"cookie:{cookie_id}",))
                     )
                     list_entries(conn, self.config, current, entries, history_scan=history_scan, has_active_cookie=active_cookie)
-                    more_history = False
+                    if history_start == 1:
+                        set_meta(conn, f"last_head_check:{source['id']}", stamp(now))
+                    more_history = resume_history
                     gen_current = get_meta(conn, f"history_gen:{source['id']}") == history_gen
-                    if history_scan and deep and current_policy.fetch_history and gen_current:
+                    if resume_history and current_policy.fetch_history and gen_current:
+                        set_meta(conn, resume_key, stamp(now))
+                    elif history_scan and current_policy.fetch_history and gen_current:
+                        conn.execute("DELETE FROM meta WHERE key=?", (resume_key,))
                         exhausted = len(entries) < scan_limit
                         if not exhausted:
                             next_offset = history_start + len(entries)
@@ -342,14 +419,16 @@ class Discovery:
                         else:
                             conn.execute("DELETE FROM meta WHERE key IN (?,?)",
                                          (f"history_scan:{source['id']}", f"history_cursor:{source['id']}"))
-                    elif not current_policy.fetch_history and gen_current:
+                    elif not bounded_head and not current_policy.fetch_history and gen_current:
                         conn.execute("DELETE FROM meta WHERE key IN (?,?)",
                                      (f"history_scan:{source['id']}", f"history_cursor:{source['id']}"))
+                    if more_history and not next_check_overridden:
+                        next_check = stamp(now, seconds=300)
                     conn.execute(
                         """UPDATE sources SET last_checked_at=?,last_ok_at=?,next_check_at=?,consecutive_failures=0,
                            last_error_category=NULL,last_error_message=NULL,http_etag=?,http_last_modified=?,updated_at=? WHERE id=?""",
                         (stamp(now), stamp(now),
-                         stamp(now) if more_history else (current["next_check_at"] if next_check_overridden else next_check),
+                         current["next_check_at"] if next_check_overridden else next_check,
                          atom.etag if atom else current["http_etag"],
                          atom.last_modified if atom else current["http_last_modified"], stamp(now), current["id"]),
                     )

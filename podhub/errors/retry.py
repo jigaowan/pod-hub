@@ -48,8 +48,8 @@ def plan_retry(
             delay = (release + 900 - now.timestamp()) if future_release else (1800, 3600, 7200)[min(count - 1, 2)]
         elif category == Category.SOFT_UNAVAILABLE:
             state = VideoState.UNAVAILABLE
-            if count <= len(retry.soft_unavailable_recheck_days):
-                delay = retry.soft_unavailable_recheck_days[count - 1] * 86400
+            days = retry.soft_unavailable_recheck_days
+            delay = days[min(count - 1, len(days) - 1)] * 86400
         else:
             charged = True
             schedule = {

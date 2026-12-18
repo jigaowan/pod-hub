@@ -45,6 +45,8 @@ class Category(StrEnum):
 
 
 class Scope(StrEnum):
+    SOURCE = "source"
+    REQUEST = "request"
     VIDEO = "video"
     GLOBAL = "global"
     TOOLCHAIN = "toolchain"

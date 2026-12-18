@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import logging
+import random
 import shutil
 import sqlite3
 from pathlib import Path
@@ -16,8 +17,8 @@ from podhub.config import Config
 from podhub.core.attempts import finish_attempt, interrupt_attempt
 from podhub.core.discovery import cookie_for
 from podhub.core.notifications import Notifier, Transition
-from podhub.db.connection import Database
-from podhub.db.repositories import activate_video, policy_for, public_media, upsert_video, wanted_source_title
+from podhub.db.connection import Database, set_meta
+from podhub.db.repositories import activate_video, effective_pacing, policy_for, public_media, upsert_video, wanted_source_title
 from podhub.domain.enums import Category, VideoState
 from podhub.domain.models import stamp, utc_now
 from podhub.errors.breaker import Breakers
@@ -206,7 +207,7 @@ class Downloader:
                        WHERE e.video_id=? AND e.state='wanted' AND s.enabled=1 LIMIT 1""", (vid,),
                 ).fetchone())
             reason = "Interrupted by shutdown" if enabled_wanted else "Stopped by administrator"
-            self.return_claim(vid, attempt, reason, clear_deadline=not still_wanted)
+            self.return_claim(vid, attempt, reason, clear_deadline=not still_wanted, started=True)
             if not still_wanted:
                 shutil.rmtree(parts, ignore_errors=True)
             raise
@@ -215,7 +216,18 @@ class Downloader:
             failure = classify(run, used_cookie=cookie_id is not None)
             await self.record_failure(video, source_id, cookie_id, cookie_updated_at, attempt, run, failure)
 
-    def return_claim(self, vid: str, attempt: int, reason: str, *, clear_deadline: bool = False) -> None:
+    def pace_completion(self, conn: sqlite3.Connection, attempt: int) -> None:
+        pacing = effective_pacing(conn, self.config)
+        now = utc_now()
+        if pacing.min_download_gap_s:
+            delay = pacing.min_download_gap_s * random.uniform(1.0, 1.2)
+            set_meta(conn, "download_after", stamp(now, seconds=delay))
+        if pacing.backfill_daily_cap and conn.execute(
+            "SELECT 1 FROM attempts WHERE id=? AND is_backfill=1", (attempt,),
+        ).fetchone():
+            set_meta(conn, "history_after", stamp(now, seconds=86400 / pacing.backfill_daily_cap))
+
+    def return_claim(self, vid: str, attempt: int, reason: str, *, clear_deadline: bool = False, started: bool = False) -> None:
         with self.db.transaction() as conn:
             owns_claim = bool(conn.execute(
                 "SELECT 1 FROM attempts WHERE id=? AND outcome='running'", (attempt,),
@@ -230,6 +242,8 @@ class Downloader:
             else:
                 conn.execute("UPDATE videos SET state='pending',running_since=NULL WHERE video_id=? AND state='running'", (vid,))
             interrupt_attempt(conn, self.breakers, attempt, reason)
+            if started:
+                self.pace_completion(conn, attempt)
 
     def finish_filtered(
         self, video: sqlite3.Row, attempt: int, run: RunResult, cookie_id: int | None,
@@ -256,6 +270,7 @@ class Downloader:
                    THEN give_up_at ELSE NULL END WHERE video_id=? AND state='running'""", (vid, vid),
             )
             _, events = finish_attempt(conn, self.breakers, attempt, run, "skipped", cookie_id=cookie_id, cookie_updated_at=cookie_updated_at)
+            self.pace_completion(conn, attempt)
             return events
 
     def finish_ready(
@@ -283,6 +298,7 @@ class Downloader:
             degradable = failure if failure and failure.category == Category.DEGRADABLE_POSTPROCESS else None
             _, events = finish_attempt(conn, self.breakers, attempt, run, "ok" if eligible else "skipped",
                                        degradable, cookie_id, cookie_updated_at=cookie_updated_at)
+            self.pace_completion(conn, attempt)
             return events
 
     async def record_failure(
@@ -296,6 +312,7 @@ class Downloader:
             outcome = "deferred" if failure.category == Category.NOT_READY else "error"
             classified, events = finish_attempt(conn, self.breakers, attempt, run, outcome, failure, cookie_id,
                                                 cookie_updated_at=cookie_updated_at)
+            self.pace_completion(conn, attempt)
             assert classified is not None
             alternate = classified.category == Category.AUTH_REQUIRED and any(
                 row["id"] != source_id and row["cookie_profile_id"]

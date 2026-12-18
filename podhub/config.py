@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Self
 from urllib.parse import urlsplit
@@ -54,12 +56,39 @@ class Toolchain(SettingsModel):
     ytdlp_extractor_args: str = ""
 
 
+log = logging.getLogger(__name__)
+RETIRED_PACING = {
+    "max_concurrent_downloads", "min_launch_gap_s", "launch_jitter_s",
+    "backfill_min_gap_s", "backfill_jitter_s",
+}
+
+
+@lru_cache(maxsize=32)
+def _warn_legacy(keys: tuple[str, ...]) -> None:
+    log.warning("Retired pacing settings detected (%s). Use min_download_gap_s for spacing.", ", ".join(keys))
+
+
+def reject_retired_pacing(keys: set[str]) -> None:
+    if keys:
+        raise ValueError(
+            f"Retired pacing setting(s): {', '.join(sorted(keys))}. "
+            "Use min_download_gap_s instead of min_launch_gap_s and remove retired pacing options."
+        )
+
+
+def normalize_pacing(values: dict[str, Any]) -> dict[str, Any]:
+    legacy = RETIRED_PACING.intersection(values)
+    if not legacy:
+        return values
+    _warn_legacy(tuple(sorted(legacy)))
+    result = {k: v for k, v in values.items() if k not in legacy}
+    if "min_launch_gap_s" in values:
+        result.setdefault("min_download_gap_s", values["min_launch_gap_s"])
+    return result
+
+
 class Pacing(SettingsModel):
-    max_concurrent_downloads: PositiveInt = 1
-    min_launch_gap_s: float = Field(default=20, ge=0, allow_inf_nan=False)
-    launch_jitter_s: float = Field(default=25, ge=0, allow_inf_nan=False)
-    backfill_min_gap_s: float = Field(default=60, ge=0, allow_inf_nan=False)
-    backfill_jitter_s: float = Field(default=90, ge=0, allow_inf_nan=False)
+    min_download_gap_s: float = Field(default=120, ge=0, allow_inf_nan=False)
     backfill_daily_cap: int = Field(default=30, ge=0)
     daily_download_cap: int = Field(default=0, ge=0)
     default_check_interval_s: PositiveInt = 1800
@@ -82,14 +111,11 @@ class Retry(SettingsModel):
     transient_backoff_s: Backoffs = Field(default_factory=lambda: [120, 600, 1800, 7200, 21600])
     download_403_backoff_s: Backoffs = Field(default_factory=lambda: [120, 900, 3600])
     unclassified_backoff_s: Backoffs = Field(default_factory=lambda: [600, 3600, 21600])
-    soft_unavailable_recheck_days: Backoffs = Field(default_factory=lambda: [1, 7, 30])
+    soft_unavailable_recheck_days: Backoffs = Field(default_factory=lambda: [1, 3, 7])
 
 
 class Breaker(SettingsModel):
-    correlation_window_s: PositiveInt = 600
-    correlation_distinct_sources: PositiveInt = 3
     cooldown_steps_s: Backoffs = Field(default_factory=lambda: [1800, 7200, 21600])
-    max_trips_per_24h: PositiveInt = 3
 
 
 class Disk(SettingsModel):
@@ -192,6 +218,14 @@ def load_config(path: str | Path | None = None) -> Config:
                         data.setdefault(section, {})[key] = json.loads(raw)
                     except ValueError:
                         data.setdefault(section, {})[key] = raw
+    retired: set[str] = set()
+    if isinstance(data.get("pacing"), dict):
+        retired.update(RETIRED_PACING.intersection(data["pacing"]))
+    for key in RETIRED_PACING:
+        for env_name in (f"PODHUB_PACING__{key.upper()}", f"PODHUB_{key.upper()}"):
+            if env_name in os.environ:
+                retired.add(env_name)
+    reject_retired_pacing(retired)
     wrapped_python = os.environ.get("PODHUB_DEFAULT_YTDLP_PYTHON")
     if wrapped_python:
         data.setdefault("toolchain", {}).setdefault("ytdlp_python", wrapped_python)

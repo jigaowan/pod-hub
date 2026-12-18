@@ -15,7 +15,7 @@
   <div class="section-head">
     <div>
       <h2>Queue · {{ dispatch_status.effective_state|capitalize }}</h2>
-      <p class="panel-desc">Background downloads are currently paused or blocked.</p>
+      <p class="panel-desc">Background downloads are currently paused or blocked.{% if dispatch_status.source_refresh_active %} Source refresh stays active.{% endif %}</p>
     </div>
   </div>
   {% if dispatch_status.paused %}
@@ -33,7 +33,7 @@
   <div class="alert-item">
     <div class="alert-body wrap">
       <div class="alert-title">
-        <strong>{{ 'Local health' if row.key == 'local' else 'Global rate limit' }} · {{ row.state|replace('_',' ') }}</strong>
+        <strong>{{ 'Local health' if row.key == 'local' else 'Download cooldown' }} · {{ row.state|replace('_',' ') }}</strong>
       </div>
       {% if row.reason_message or row.reason_category %}
       <p class="alert-detail">{{ row.reason_message or row.reason_category }}</p>
@@ -64,41 +64,29 @@
   <details>
     <summary class="pacing-summary">
       <span class="pacing-title">Queue Pacing &amp; Rate Limits</span>
-      <span class="muted summary-meta">Today: {{ pacing_stats.today_total }} total · {{ pacing_stats.today_backfill }}/{{ pacing.backfill_daily_cap or '∞' }} history{% if has_pacing_override %} · <span class="badge accent">Custom</span>{% endif %}</span>
+      <span class="muted summary-meta">Rolling 24h · {{ pacing_stats.total }}/{{ pacing.daily_download_cap or '∞' }} download attempts · {{ pacing_stats.backfill }} history{% if has_pacing_override %} · <span class="badge accent">Custom</span>{% endif %}</span>
     </summary>
-    <p class="panel-desc">Slow down or cap downloads to stay polite and avoid YouTube 429 rate limits.</p>
+    <p class="panel-desc">One download runs at a time. Existing wait times survive edits and restarts.</p>
+    {% for label, deadline in [('Download', dispatch_status.next_download_at), ('History', dispatch_status.next_history_at), ('Discovery', dispatch_status.next_discovery_at)] %}
+      {% if deadline %}<p class="muted">{{ label }} pacing deadline · {{ deadline[:19]|replace('T',' ') }} UTC</p>{% endif %}
+    {% endfor %}
     <form method="post" class="stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="settings-groups three-col">
         <fieldset class="setting-group">
-          <legend>Concurrency &amp; Daily Caps</legend>
-          <div class="field-block">
-            <label>Max concurrent downloads <input name="max_concurrent_downloads" type="number" min="1" value="{{ pacing.max_concurrent_downloads }}" required></label>
-            <p class="field-hint">How many videos can download at the same time (1 is safest).</p>
-          </div>
-          <div class="pair-row">
-            <label class="field-sub">Total daily cap <input name="daily_download_cap" type="number" min="0" value="{{ pacing.daily_download_cap }}" required></label>
-            <label class="field-sub">History daily cap <input name="backfill_daily_cap" type="number" min="0" value="{{ pacing.backfill_daily_cap }}" required></label>
-          </div>
-          <p class="field-hint">Maximum downloads per UTC day (0 = unlimited).</p>
+          <legend>Download spacing</legend>
+          <label>Minimum delay (seconds) <input name="min_download_gap_s" type="number" min="0" step="any" value="{{ pacing.min_download_gap_s }}" required></label>
+          <p class="field-hint">After completion, wait this long plus up to 20% random delay. Set to 0 for no delay.</p>
         </fieldset>
-
         <fieldset class="setting-group">
-          <legend>Normal Download Spacing</legend>
-          <div class="pair-row">
-            <label class="field-sub">Min delay (s) <input name="min_launch_gap_s" type="number" min="0" step="any" value="{{ pacing.min_launch_gap_s }}" required></label>
-            <label class="field-sub">Random jitter (s) <input name="launch_jitter_s" type="number" min="0" step="any" value="{{ pacing.launch_jitter_s }}" required></label>
-          </div>
-          <p class="field-hint">Wait at least Min delay plus 0–Jitter random seconds between starting downloads.</p>
+          <legend>History spacing</legend>
+          <label>History attempts per day <input name="backfill_daily_cap" type="number" min="0" value="{{ pacing.backfill_daily_cap }}" required></label>
+          <p class="field-hint">History waits 24 hours divided by this number after each history attempt. Set to 0 for no extra wait.</p>
         </fieldset>
-
         <fieldset class="setting-group">
-          <legend>History Backfill Spacing</legend>
-          <div class="pair-row">
-            <label class="field-sub">Extra delay (s) <input name="backfill_min_gap_s" type="number" min="0" step="any" value="{{ pacing.backfill_min_gap_s }}" required></label>
-            <label class="field-sub">Extra jitter (s) <input name="backfill_jitter_s" type="number" min="0" step="any" value="{{ pacing.backfill_jitter_s }}" required></label>
-          </div>
-          <p class="field-hint">Extra pause added when downloading older archive episodes.</p>
+          <legend>Rolling 24h limit</legend>
+          <label>Total download attempts <input name="daily_download_cap" type="number" min="0" value="{{ pacing.daily_download_cap }}" required></label>
+          <p class="field-hint">Includes retries and history in the last 24 hours. Set to 0 for unlimited attempts.</p>
         </fieldset>
       </div>
       <div class="actions">

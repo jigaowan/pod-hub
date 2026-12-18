@@ -7,7 +7,7 @@ from podhub.core.notifications import Transition
 from podhub.domain.enums import Category, Scope
 from podhub.domain.models import stamp
 from podhub.errors.breaker import Breakers
-from podhub.errors.taxonomy import Classification, cookie_failure, has_cookie_invalidation
+from podhub.errors.taxonomy import Classification, cookie_failure, has_cookie_invalidation, has_explicit_429
 from podhub.ytdlp.runner import RunResult
 
 
@@ -25,13 +25,16 @@ def finish_attempt(
     cookie_updated_at: str | None = None,
 ) -> tuple[Classification | None, list[Transition]]:
     ended = stamp()
+    status = run.error.get("http_status")
+    if status is None and has_explicit_429(run):
+        status = 429
     conn.execute(
         """UPDATE attempts SET ended_at=?,phase_reached=?,outcome=?,category=?,scope=?,confidence=?,
            exit_code=?,http_status=?,error_excerpt=?,warnings_json=?,ytdlp_version=?,bytes_downloaded=?,avg_bps=?
            WHERE id=?""",
         (ended, run.phase, outcome, failure.category if failure else None,
          failure.scope if failure else None, failure.confidence if failure else None, run.exit_code,
-         run.error.get("http_status"), failure.reason if failure else None, json.dumps(run.warnings),
+         status, failure.reason if failure else None, json.dumps(run.warnings),
          run.version, run.bytes_downloaded, run.avg_bps, attempt),
     )
     cookie_stale = False
@@ -57,7 +60,7 @@ def finish_attempt(
         )
     if outcome in ("ok", "deferred") or (outcome == "skipped" and run.probe):
         transitions.extend(breakers.complete_probe(conn, attempt, key))
-    elif run.error.get("http_status") not in (429, 403) and failure and failure.category in (
+    elif status not in (429, 403) and failure and failure.category in (
         Category.PERMANENT_UNAVAILABLE, Category.SOFT_UNAVAILABLE, Category.AUTH_REQUIRED,
     ):
         transitions.extend(breakers.complete_probe(conn, attempt, key))

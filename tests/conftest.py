@@ -64,7 +64,7 @@ def config(tmp_path: Path) -> Config:
     return Config.model_validate({
         "paths": {"state_dir": tmp_path / "state", "output_dir": tmp_path / "output"},
         "toolchain": {"ytdlp_python": sys.executable, "ffprobe_path": "ffprobe", "js_runtime": ""},
-        "disk": {"min_free_gb": 0}, "pacing": {"min_launch_gap_s": 0, "launch_jitter_s": 0},
+        "disk": {"min_free_gb": 0}, "pacing": {"min_download_gap_s": 0},
         "defaults": {"min_duration_s": 0},
     })
 

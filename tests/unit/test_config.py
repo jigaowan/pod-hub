@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
+
 import pytest
 
-from podhub.config import Config, Notify, load_config
+from podhub.config import Config, Notify, Pacing, _warn_legacy, load_config
+from podhub.db.connection import set_meta
 from podhub.domain.policy import SourcePolicy
 from podhub.storage.paths import canonical_video, parse_video
 
@@ -70,3 +73,50 @@ def test_notification_defaults_and_template():
     for invalid in ("[1]", "null", "{", '"string"', '{"n":NaN}', '{"n":1e999}', '{"n":Infinity}'):
         with pytest.raises(ValueError):
             Notify(webhook_body_template=invalid)
+
+
+def test_retired_db_pacing_warning_once_per_key_set(services, caplog):
+    _warn_legacy.cache_clear()
+    for payload in (
+        '{"backfill_min_gap_s":45}',
+        '{"backfill_min_gap_s":45,"backfill_jitter_s":30}',
+    ):
+        with services.db.transaction() as conn:
+            set_meta(conn, "pacing_overrides", payload)
+        for _ in range(2):
+            assert services.effective_pacing() == services.config.pacing
+    warnings = [msg for name, level, msg in caplog.record_tuples if name == "podhub.config" and level == logging.WARNING]
+    assert len(warnings) == 2
+    assert "(backfill_min_gap_s)" in warnings[0]
+    assert "(backfill_jitter_s, backfill_min_gap_s)" in warnings[1]
+
+
+def test_pacing_migration_and_static_rejection(tmp_path, monkeypatch, services):
+    assert Pacing().model_dump() == {
+        "min_download_gap_s": 120, "backfill_daily_cap": 30, "daily_download_cap": 0,
+        "default_check_interval_s": 1800, "playlist_check_interval_s": 3600,
+    }
+    path = tmp_path / "legacy.toml"
+    path.write_text("[pacing]\nmin_launch_gap_s=17\nmax_concurrent_downloads=3\nlaunch_jitter_s=10\n")
+    with pytest.raises(ValueError, match="Retired pacing setting.*min_download_gap_s"):
+        load_config(path)
+    path.write_text("[pacing]\nbackfill_min_gap_s=45\n")
+    with pytest.raises(ValueError, match="backfill_min_gap_s"):
+        load_config(path)
+    path.write_text("[pacing]\nmin_download_gap_s=12\n")
+    assert load_config(path).pacing.min_download_gap_s == 12
+    for env_name in ("PODHUB_MIN_LAUNCH_GAP_S", "PODHUB_PACING__BACKFILL_JITTER_S"):
+        monkeypatch.setenv(env_name, "23")
+        with pytest.raises(ValueError, match=env_name):
+            load_config(path)
+        monkeypatch.delenv(env_name)
+    path.write_text("[pacing]\nunknown=1")
+    with pytest.raises(ValueError, match="unknown"):
+        load_config(path)
+    with services.db.transaction() as conn:
+        set_meta(conn, "pacing_overrides", '{"min_launch_gap_s":7,"backfill_min_gap_s":1,"backfill_jitter_s":5}')
+    assert services.effective_pacing().min_download_gap_s == 7
+    with services.db.transaction() as conn:
+        set_meta(conn, "pacing_overrides", '{"unknown":42}')
+    with pytest.raises(ValueError, match="unknown"):
+        services.effective_pacing()

@@ -163,9 +163,9 @@ async def test_admin_queue_status_bulk_retry_and_video_timeline(services, source
         assert f'action="/admin/videos/{VIDEO}"' in failed_html
         assert 'name="action" value="retry"' not in client.get("/admin/videos?status=queue").text
         assert "Attempt timeline" in client.get(f"/admin/videos/{VIDEO}").text
-        assert client.post("/admin/videos", data={"action": "pacing", "max_concurrent_downloads": "2", "min_launch_gap_s": "10", "launch_jitter_s": "15", "backfill_min_gap_s": "45", "backfill_jitter_s": "30", "backfill_daily_cap": "12", "daily_download_cap": "50"}, headers=csrf).status_code == 200
+        assert client.post("/admin/videos", data={"action": "pacing", "min_download_gap_s": "10", "backfill_daily_cap": "12", "daily_download_cap": "50"}, headers=csrf).status_code == 200
         assert services.effective_pacing().backfill_daily_cap == 12
-        assert services.effective_pacing().max_concurrent_downloads == 2
+        assert services.effective_pacing().min_download_gap_s == 10
         assert "&#34;backfill_daily_cap&#34;: 12" in client.get("/admin/cookies").text
         assert client.post("/admin/videos", data={"action": "reset-pacing"}, headers=csrf).status_code == 200
         assert services.effective_pacing().backfill_daily_cap == services.config.pacing.backfill_daily_cap
@@ -347,7 +347,14 @@ async def test_dispatch_status_and_queue_recovery_actions(services, source_facto
         response = client.post("/admin/system", data={"action": "doctor"}, headers=csrf)
         assert ">Paused</strong>" in response.text
         response = client.post("/admin/system", data={"action": "resume"}, headers=csrf)
-        assert "Blocked by global cooldown" in response.text
+        assert "Blocked by download cooldown" in response.text
+        assert services.dispatch_status()["source_refresh_active"]
+        assert services.dispatch_status()["download_blocked"]
+        for path in ("/admin/status", "/admin/videos"):
+            page = client.get(path).text
+            assert "Rolling 24h" in page and "Source refresh stays active" in page
+            assert "Download cooldown" in page
+        assert 'name="min_download_gap_s"' in page and "min_launch_gap_s" not in page
         response = client.post("/admin/system", data={"action": "reset", "key": "global"}, headers=csrf)
         assert ">Running</strong>" in response.text
         assert 'aria-label="Dispatch status"' not in client.get("/admin/videos").text
@@ -447,3 +454,15 @@ def test_notification_settings(services, monkeypatch):
         assert "Reset Defaults" not in action("notify_reset").text
         assert services.last_notify_test() is None
         assert not services.has_notify_override() and services.effective_notify() == services.config.notify
+
+
+def test_cookie_validation_rate_limit_message(services):
+    cid = services.save_cookie("Login", COOKIES)
+
+    async def limited(*args, **kwargs):
+        return RunResult(error={"http_status": 429})
+
+    services.runner.run = limited
+    with TestClient(create_app(services=services, run_scheduler=False)) as client:
+        response = client.post("/admin/cookies", data={"action": "validate", "id": cid}, headers=csrf_headers(client))
+        assert "Cookie validation was rate-limited. Cookie status is unchanged." in response.text

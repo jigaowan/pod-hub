@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
 from podhub.core.attempts import finish_attempt
 from podhub.db.repositories import claim_video, start_attempt
+from podhub.domain.enums import Scope
 from podhub.domain.models import stamp, utc_now
 from podhub.errors.retry import plan_retry
-from podhub.errors.taxonomy import classify
+from podhub.errors.taxonomy import classify, has_explicit_429
 from podhub.ytdlp.runner import RunResult
 
 from conftest import COOKIES, OTHER, VIDEO
@@ -28,6 +30,10 @@ from conftest import COOKIES, OTHER, VIDEO
     (RunResult(phase="postprocess", error={"msg": "Thumbnail embed failed"}), False, ("degradable_postprocess", "video", "medium")),
     (RunResult(error={"exc_class": "CorruptedArtifact"}), False, ("corrupted_artifact", "video", "high")),
     (RunResult(exit_code=137), False, ("local_resource", "local", "high")),
+    (RunResult(error={"msg": "ERROR: \r[download] Got error: 9630005 bytes read, 817815 more expected"}, phase="download"), False, ("transient_network", "video", "medium")),
+    (RunResult(error={"exc_class": "IncompleteRead", "msg": "truncated"}), False, ("transient_network", "video", "high")),
+    (RunResult(error={"msg": "[youtube] abc: No video formats found!"}, warnings=["Unable to download API page: HTTP Error 403: Forbidden"], phase="download"), False, ("download_403", "video", "medium")),
+    (RunResult(error={"msg": "[youtube] abc: No video formats found!"}, phase="download"), False, ("unclassified", "video", "low")),
     (RunResult(error={"msg": "unexpected failure"}), False, ("unclassified", "video", "low")),
 ])
 def test_classification_matrix(run, cookie, expected):
@@ -109,7 +115,7 @@ async def test_soft_unavailable_rechecks_through_hard_deadline(services, source_
     failure = classify(RunResult(error={"msg": "Private video"}))
     now = utc_now()
     with services.db.transaction() as conn:
-        for delay_days in [1, 7, 30, None]:
+        for delay_days in [1, 3, 7, 7, 7]:
             video, source_id = claim_video(conn, stamp(now))
             assert source_id == sid
             decision = plan_retry(services.config.retry, video, failure, now=now)
@@ -118,15 +124,10 @@ async def test_soft_unavailable_rechecks_through_hard_deadline(services, source_
                 "UPDATE videos SET state=?,next_attempt_at=?,category_attempts_json=?,last_category=? WHERE video_id=?",
                 (decision.state, decision.next_attempt_at, json.dumps(decision.category_attempts), failure.category, VIDEO),
             )
-            if delay_days is None:
-                assert decision.next_attempt_at is None
-                assert stamp(now) > video["give_up_at"]
-                assert claim_video(conn, stamp(now + timedelta(days=90))) is None
-                assert conn.execute("SELECT state FROM videos WHERE video_id=?", (VIDEO,)).fetchone()[0] == "unavailable"
-            else:
-                now += timedelta(days=delay_days)
-                assert decision.next_attempt_at == stamp(now)
-                assert claim_video(conn, stamp(now, seconds=-1)) is None
+            now += timedelta(days=delay_days)
+            assert decision.next_attempt_at == stamp(now)
+            assert claim_video(conn, stamp(now, seconds=-1)) is None
+        assert stamp(now) > video["give_up_at"]
 
 
 def test_global_breaker_cooldown_is_capped(services):
@@ -259,3 +260,33 @@ async def test_stale_cookie_attempt_does_not_trip_updated_profile(services):
 
 def test_missing_cookie_file_is_task_scoped():
     assert classify(RunResult(error={"exc_class": "FileNotFoundError", "msg": "cookies.txt"})).scope == "video"
+
+
+@pytest.mark.parametrize("scope", [Scope.SOURCE, Scope.REQUEST])
+@pytest.mark.parametrize("warning,status,expected", [
+    ("HTTP Error 429: Too Many Requests", None, 429), ("HTTP Error 429", 403, 403),
+    ("confirm you are not a robot", None, None), ("captcha challenge", None, None),
+    ("Too Many Requests", None, None), ("rate-limited", None, None),
+])
+def test_operation_rate_evidence(services, scope, warning, status, expected):
+    run = RunResult(error={"msg": "Sign in required", "http_status": status}, warnings=[warning])
+    failure = classify(run)
+    assert failure.category == "rate_limit_or_bot" and failure.retryable
+    assert has_explicit_429(run) == warning.startswith("HTTP")
+    with services.db.transaction() as conn:
+        attempt = start_attempt(conn, "discovery")
+        finish_attempt(conn, services.breakers, attempt, run, "error", replace(failure, scope=scope))
+        assert conn.execute("SELECT http_status FROM attempts WHERE id=?", (attempt,)).fetchone()[0] == expected
+        assert services.breakers.allowed(conn, ("global",))
+    run.error["msg"] = "no space left"
+    assert classify(run).scope == Scope.LOCAL
+
+
+def test_nonblocking_rate_warning_is_visible(services):
+    run = RunResult(warnings=["HTTP Error 429: Too many requests"])
+    with services.db.transaction() as conn:
+        attempt = start_attempt(conn, "download")
+        finish_attempt(conn, services.breakers, attempt, run, "ok")
+        assert services.breakers.allowed(conn, ("global",))
+        assert conn.execute("SELECT http_status FROM attempts").fetchone()[0] == 429
+    assert services.dispatch_status()["extraction_warnings"]["sample"] == run.warnings[0]

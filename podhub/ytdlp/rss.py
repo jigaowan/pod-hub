@@ -12,6 +12,10 @@ YT = "{http://www.youtube.com/xml/schemas/2015}"
 MEDIA = "{http://search.yahoo.com/mrss/}"
 
 
+class AtomRateLimitError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class AtomResult:
     entries: list[dict[str, Any]]
@@ -33,7 +37,21 @@ async def fetch_atom(
     response = await client.get("https://www.youtube.com/feeds/videos.xml", params=params, headers=headers)
     if response.status_code == 304:
         return AtomResult([], response.headers.get("etag", etag), response.headers.get("last-modified", last_modified), True)
+    body = response.content.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    # Only explicit challenge evidence should suppress fallback on ordinary HTTP errors.
+    if response.status_code != 429 and b"<feed" not in body and any(token in body for token in (
+        b"not a bot", b"not a robot", b"captcha", b"too many requests", b"http error 429",
+    )):
+        if b"http error 429" in body:
+            raise AtomRateLimitError("HTTP Error 429")
+        raise AtomRateLimitError("unexpected HTML or challenge response")
     response.raise_for_status()
+    if response.is_success and (
+        not body.startswith(b"<")
+        or body.startswith((b"<!doctype html", b"<html"))
+        or "text/html" in response.headers.get("content-type", "").lower()
+    ):
+        raise AtomRateLimitError("unexpected non-XML or HTML response")
     root = ET.fromstring(response.content)
     if root.tag != f"{ATOM}feed":
         raise ET.ParseError("expected a YouTube Atom feed")

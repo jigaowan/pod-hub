@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -14,7 +15,8 @@ from podhub.core.retention import reconcile, sweep
 from podhub.core.scheduler import Scheduler
 from podhub.db.connection import get_meta, set_meta
 from podhub.db.repositories import claim_video, start_attempt, upsert_video
-from podhub.domain.models import stamp, utc_now
+from podhub.domain.models import SourceIdentity, stamp, utc_now
+from podhub.domain.policy import SourcePolicy
 from podhub.errors.taxonomy import classify
 from podhub.main import create_app
 from podhub.outputs.rss import ITUNES, PODCAST
@@ -312,10 +314,10 @@ async def test_scheduler_dispatches_and_honors_pause_and_daily_cap(services, sou
         assert {row[0] for row in conn.execute("SELECT state FROM videos")} == {"pending", "ready"}
 
 
-async def test_scheduler_backfill_daily_cap_does_not_block_new_uploads(services, source_factory, sample_media):
+async def test_history_cadence_does_not_block_new_uploads(services, source_factory, sample_media):
     sid = await source_factory("BackfillCap")
     services.runner.media = sample_media
-    services.update_pacing({"backfill_daily_cap": 1, "backfill_min_gap_s": 0, "backfill_jitter_s": 0, "min_launch_gap_s": 0, "launch_jitter_s": 0})
+    services.update_pacing({"backfill_daily_cap": 1})
     services.add_video(sid, VIDEO)
     services.add_video(sid, OTHER)
     services.add_video(sid, THIRD)
@@ -329,27 +331,27 @@ async def test_scheduler_backfill_daily_cap_does_not_block_new_uploads(services,
     # 1st tick claims high-priority new upload (THIRD); does not consume backfill cap.
     await scheduler.tick()
     await asyncio.gather(*scheduler.tasks["download"])
-    # 2nd tick claims newest historical video (VIDEO); hits backfill_daily_cap=1.
+    # 2nd tick claims newest historical video (VIDEO); starts a 24-hour history delay.
     await scheduler.tick()
     await asyncio.gather(*scheduler.tasks["download"])
-    # 3rd tick must NOT claim remaining historical video (OTHER) because backfill cap is reached.
+    # 3rd tick must NOT claim remaining historical video (OTHER) during the delay.
     await scheduler.tick()
     assert not scheduler.tasks.get("download")
     with services.db.connect() as conn:
         assert dict(conn.execute("SELECT video_id,state FROM videos")) == {
             THIRD: "ready", VIDEO: "ready", OTHER: "pending",
         }
-    # A new upload that fails once (drops to priority 30) must NOT be counted as history and MUST still retry when history cap is full.
+    # A new upload that fails once (drops to priority 30) must NOT be counted as history and MUST still retry during the history delay.
     retry_vid = "retrynew001"
     services.add_video(sid, retry_vid)
     with services.db.transaction() as conn:
         conn.execute("UPDATE videos SET priority=30,attempt_count=1,last_category='transient_network' WHERE video_id=?", (retry_vid,))
-    assert services.pacing_stats()["today_backfill"] == 1
+    assert services.pacing_stats()["backfill"] == 1
     await scheduler.tick()
     await asyncio.gather(*scheduler.tasks["download"])
     with services.db.connect() as conn:
         assert conn.execute("SELECT state FROM videos WHERE video_id=?", (retry_vid,)).fetchone()[0] == "ready"
-        assert services.pacing_stats()["today_backfill"] == 1
+        assert services.pacing_stats()["backfill"] == 1
 
 
 async def test_unattempted_queued_history_never_expires_before_first_attempt(services, source_factory, sample_media):
@@ -379,6 +381,7 @@ async def test_unattempted_queued_history_never_expires_before_first_attempt(ser
 
 
 async def test_stopping_running_download_cancels_task_and_marks_stopped(services, source_factory, sample_media):
+    services.update_pacing({"min_download_gap_s": 60})
     sid = await source_factory("StopRunning")
     services.add_video(sid, VIDEO)
     started = asyncio.Event()
@@ -406,9 +409,11 @@ async def test_stopping_running_download_cancels_task_and_marks_stopped(services
         assert (entry["state"], entry["filter_reason"]) == ("filtered", "Skipped by administrator")
         attempt = conn.execute("SELECT outcome,error_excerpt FROM attempts WHERE kind='download' AND video_id=?", (VIDEO,)).fetchone()
         assert (attempt["outcome"], attempt["error_excerpt"]) == ("skipped", "Stopped by administrator")
+        assert get_meta(conn, "download_after") > stamp()
 
 
 async def test_return_claim_checks_attempt_ownership_and_prestart_cancel_cleans_up(services, source_factory):
+    services.update_pacing({"min_download_gap_s": 60})
     sid = await source_factory("ClaimOwnership")
     services.add_video(sid, VIDEO)
     with services.db.transaction() as conn:
@@ -431,6 +436,7 @@ async def test_return_claim_checks_attempt_ownership_and_prestart_cancel_cleans_
     await asyncio.gather(*list(scheduler.tasks.get("download", ())), return_exceptions=True)
     with services.db.connect() as conn:
         assert conn.execute("SELECT state,running_since FROM videos WHERE video_id=?", (VIDEO,)).fetchone()[:] == ("pending", None)
+        assert not get_meta(conn, "download_after")
         assert conn.execute("SELECT outcome,error_excerpt FROM attempts WHERE id=?", (new_attempt,)).fetchone()[:] == ("skipped", "Stopped by administrator")
 
 
@@ -506,7 +512,9 @@ async def test_link_ready_isolates_source_failure_and_publishes_other_sources(se
         return real_publish(conn, source, video_id, origin, hardlink=hardlink)
 
     monkeypatch.setattr(services.downloader, "publish", flaky_publish)
-    services.downloader.link_ready()
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+    await queue_scheduler(services).tick()
     with services.db.connect() as conn:
         assert conn.execute("SELECT state FROM source_entries WHERE source_id=? AND video_id=?", (c, VIDEO)).fetchone()[0] == "published"
         assert conn.execute("SELECT last_error_category FROM sources WHERE id=?", (b,)).fetchone()[0] == "local_resource"
@@ -775,3 +783,243 @@ async def test_deadline_alert_once_excludes_unavailable(services, source_factory
     assert [(e.key, e.state, e.subject, e.detail, e.category, e.reason) for e in events] == [
         (f"video:{VIDEO}", "failed", "Episode", "My Channel", "transient_network", "timeout"),
     ]
+
+
+def queue_scheduler(services):
+    with services.db.transaction() as conn:
+        for key in ("last_retention_at", "last_reconcile_at", "last_backup_at", "last_doctor_tick"):
+            set_meta(conn, key, stamp())
+    return Scheduler(services)
+
+
+@pytest.mark.parametrize("outcome", ["ok", "error", "deferred", "skipped"])
+async def test_completion_pacing_survives_restart_and_edits(services, source_factory, sample_media, outcome):
+    services.config.pacing.min_download_gap_s = 120
+    services.runner.media = sample_media
+    sid = await source_factory()
+    services.add_video(sid, VIDEO)
+    services.add_video(sid, OTHER)
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE videos SET priority=10")
+        set_meta(conn, "discovery_after", stamp(seconds=15))
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def wait_for_release():
+        started.set()
+        await release.wait()
+        if outcome == "error":
+            return RunResult(error={"msg": "timeout"})
+        if outcome == "deferred":
+            return RunResult(gate={"action": "defer", "reason": "is_live"})
+        if outcome == "skipped":
+            return RunResult(probe={"id": VIDEO}, gate={"action": "skip", "reason": "filtered"})
+        return None
+
+    services.runner.before_fetch = wait_for_release
+    scheduler = queue_scheduler(services)
+    await scheduler.tick()
+    await asyncio.wait_for(started.wait(), 2)
+    await scheduler.tick()
+    assert len(scheduler.tasks["download"]) == 1
+    assert services.dispatch_status()["next_download_at"] is None
+    before = utc_now()
+    release.set()
+    await asyncio.gather(*scheduler.tasks["download"])
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT outcome FROM attempts").fetchone()[0] == outcome
+    assert services.pacing_stats() == {"total": 1, "backfill": 1}
+    status = services.dispatch_status()
+    assert stamp(before, seconds=120) <= status["next_download_at"] <= stamp(seconds=144)
+    assert stamp(before, seconds=2880) <= status["next_history_at"] <= stamp(seconds=2880)
+    services.update_pacing({"min_download_gap_s": 2, "backfill_daily_cap": 0})
+    scheduler = Scheduler(services)
+    scheduler.recover()
+    await scheduler.tick()
+    assert not scheduler.tasks.get("download")
+    services.reset_pacing()
+    for key in ("next_download_at", "next_history_at", "next_discovery_at"):
+        assert services.dispatch_status()[key] == status[key]
+
+
+@pytest.mark.parametrize("history", [False, True])
+async def test_zero_pacing_bypasses_persisted_deadlines(services, source_factory, sample_media, history):
+    services.runner.media = sample_media
+    services.add_video(await source_factory(), VIDEO)
+    services.update_pacing({"min_download_gap_s": 120, "backfill_daily_cap": 30})
+    deadline = stamp(seconds=3600)
+    with services.db.transaction() as conn:
+        if history:
+            conn.execute("UPDATE videos SET priority=10")
+        for key in ("download_after", "history_after"):
+            set_meta(conn, key, deadline)
+    scheduler = queue_scheduler(services)
+    await scheduler.tick()
+    assert not scheduler.tasks.get("download")
+    services.update_pacing({"min_download_gap_s": 0})
+    await scheduler.tick()
+    if history:
+        assert not scheduler.tasks.get("download")
+        services.update_pacing({"backfill_daily_cap": 0})
+        await scheduler.tick()
+    assert len(scheduler.tasks["download"]) == 1
+    await asyncio.gather(*scheduler.tasks["download"])
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT outcome,is_backfill FROM attempts").fetchone()[:] == ("ok", history)
+        assert get_meta(conn, "download_after") == get_meta(conn, "history_after") == deadline
+
+
+async def test_rolling_cap_counts_only_network_attempts(services, source_factory, sample_media):
+    services.runner.media = sample_media
+    services.update_pacing({"daily_download_cap": 1})
+    services.add_video(await source_factory(), VIDEO)
+    with services.db.transaction() as conn:
+        for phase in (None, "extract"):
+            attempt = start_attempt(conn, "download", is_backfill=True)
+            conn.execute("UPDATE attempts SET outcome='skipped',phase_reached=?,started_at=? WHERE id=?",
+                         (phase, stamp(seconds=-86300), attempt))
+    scheduler = queue_scheduler(services)
+    await scheduler.tick()
+    assert not scheduler.tasks.get("download")
+    assert services.pacing_stats() == {"total": 1, "backfill": 1}
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE attempts SET started_at=? WHERE id=?", (stamp(seconds=-86401), attempt))
+    assert services.pacing_stats() == {"total": 0, "backfill": 0}
+    await scheduler.tick()
+    await asyncio.gather(*scheduler.tasks["download"])
+
+
+async def test_discovery_and_download_share_video_and_only_download_probes(services, source_factory, sample_media):
+    services.runner.media = sample_media
+    services.add_video(await source_factory(), VIDEO)
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    sid = await services.add_source(SourceIdentity("playlist", "PLplaylist", "Test", url), url, SourcePolicy(min_duration_s=0))
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+    scheduler = queue_scheduler(services)
+    await scheduler.tick()
+    assert not scheduler.tasks.get("download")
+    await asyncio.gather(*scheduler.tasks["discovery"])
+    assert services.source(sid)["last_ok_at"]
+    assert stamp(seconds=10) < services.dispatch_status()["next_discovery_at"] <= stamp(seconds=15)
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE sources SET next_check_at=NULL")
+        conn.execute("UPDATE circuit_breakers SET open_until=?", (stamp(seconds=-1),))
+        set_meta(conn, "download_after", stamp(seconds=300))
+    services.config.pacing.min_download_gap_s = 1
+    await scheduler.tick()
+    assert not scheduler.tasks.get("discovery")
+    with services.db.transaction() as conn:
+        set_meta(conn, "discovery_after", "")
+    await scheduler.tick()
+    await asyncio.gather(*scheduler.tasks["discovery"])
+    assert services.list_breakers()[0]["state"] == "half_open"
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE sources SET next_check_at=NULL")
+        for key in ("download_after", "discovery_after"):
+            set_meta(conn, key, "")
+    services.runner.entries = [{"id": VIDEO, "title": "Flat listing", "duration": 900}]
+    release = asyncio.Event()
+
+    started = asyncio.Event()
+    original = services.runner.run
+
+    async def wait_for_download(mode, **kwargs):
+        if mode == "list":
+            await asyncio.wait_for(started.wait(), 2)
+        result = await original(mode, **kwargs)
+        if mode == "fetch":
+            result.probe.update(availability="public", release_timestamp=111)
+        return result
+
+    async def hold():
+        started.set()
+        await release.wait()
+
+    services.runner.run = wait_for_download
+    services.runner.before_fetch = hold
+    await scheduler.tick()
+    await asyncio.gather(*scheduler.tasks["discovery"])
+    with services.db.connect() as conn:
+        probe = conn.execute("SELECT json_extract(context_json,'$.probe_attempt') FROM circuit_breakers").fetchone()[0]
+        assert probe == conn.execute("SELECT id FROM attempts WHERE kind='download'").fetchone()[0]
+        assert conn.execute("SELECT state FROM videos").fetchone()[0] == "running"
+    release.set()
+    await asyncio.gather(*scheduler.tasks["download"])
+    assert services.list_breakers()[0]["state"] == "closed"
+    with services.db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM source_entries WHERE state='published'").fetchone()[0] == 2
+        attempt = start_attempt(conn, "discovery", sid)
+    services.runner.entries = [{
+        "id": VIDEO, "title": "[Private video]", "description": "short", "duration": 999,
+        "availability": "private", "release_timestamp": 222, "thumbnail": "small", "live_status": "is_live",
+    }]
+    await services.discovery.sync(services.source(sid), attempt)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT outcome FROM attempts WHERE id=?", (attempt,)).fetchone()[0] == "ok"
+        row = conn.execute("SELECT * FROM videos").fetchone()
+        assert json.loads(row["meta_json"])["_flat_placeholder"] is True
+        assert row["title"].startswith("中文") and row["description"].startswith("Description")
+        assert row["duration_s"] == 2 and row["thumbnail_url"].startswith("https://")
+        assert row["availability"] == "public" and row["release_timestamp"] == 111
+        assert row["live_status"] == "not_live" and json.loads(row["meta_json"])["duration"] == 2
+
+
+async def test_cookie_validation_during_download_cooldown(services):
+    cid = services.save_cookie("Login", COOKIES)
+    with services.db.transaction() as conn:
+        services.breakers.trip(conn, "global", classify(RunResult(error={"http_status": 429})))
+    assert await services.validate_cookie(cid, VIDEO)
+    previous = dict(services.cookies()[0])
+
+    async def limited(*args, **kwargs):
+        return RunResult(error={"msg": "Sign in"}, warnings=["HTTP Error 429"])
+
+    services.runner.run = limited
+    assert not await services.validate_cookie(cid, VIDEO)
+    assert dict(services.cookies()[0]) == previous
+    with services.db.connect() as conn:
+        assert tuple(conn.execute("SELECT outcome,scope,http_status FROM attempts ORDER BY id DESC").fetchone()) == (
+            "error", "request", 429,
+        )
+        assert not services.breakers.allowed(conn, ("global",))
+
+
+async def test_abandoned_download_claim_does_not_start_delay(services, source_factory):
+    services.config.pacing.min_download_gap_s = 60
+    sid = await source_factory()
+    services.add_video(sid, VIDEO)
+    with services.db.transaction() as conn:
+        video, _ = claim_video(conn, stamp())
+        attempt = start_attempt(conn, "download", sid, VIDEO, is_backfill=True)
+        conn.execute("UPDATE sources SET enabled=0")
+    await services.downloader.execute(video, sid, attempt)
+    with services.db.transaction() as conn:
+        assert conn.execute("SELECT error_excerpt FROM attempts").fetchone()[0] == "Source changed before execution"
+        start_attempt(conn, "download", sid, VIDEO, is_backfill=True)
+    Scheduler(services).recover()
+    assert services.pacing_stats() == {"total": 0, "backfill": 0}
+    assert services.dispatch_status()["next_download_at"] is None
+    assert services.dispatch_status()["next_history_at"] is None
+
+
+async def test_interrupted_discovery_starts_delay(services):
+    url = "https://www.youtube.com/playlist?list=PLplaylist"
+    await services.add_source(SourceIdentity("playlist", "PLplaylist", "Test", url), url, SourcePolicy())
+    started = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    services.runner.run = hold
+    scheduler = queue_scheduler(services)
+    await scheduler.tick()
+    await asyncio.wait_for(started.wait(), 2)
+    task = next(iter(scheduler.tasks["discovery"]))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stamp(seconds=10) < services.dispatch_status()["next_discovery_at"] <= stamp(seconds=15)
+    with services.db.connect() as conn:
+        assert conn.execute("SELECT outcome FROM attempts").fetchone()[0] == "skipped"
